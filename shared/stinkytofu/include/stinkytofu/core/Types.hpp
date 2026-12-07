@@ -82,6 +82,13 @@ struct PassFeatureConfig {
         AscendingCache,  ///< Zigzag for cache reuse: A0 B0 B1 A1
     };
 
+    /// Main loop body structure (tensilelite: HalfPLR or not).
+    enum class LoopBody : int {
+        Unknown = 0,      ///< Neither rule below
+        SingleStage = 1,  ///< One TDM stage per body: prefetch group in its load's window
+        MultiStage = 2,   ///< Several TDM stages per body: vm_vsrc waits strict at any count
+    };
+
     enum class WmmaRefillMode : int {
         Fixed = 0,    ///< A refill issues wmmaBatchSize WMMAs
         Dynamic = 1,  ///< A refill issues WMMAs until the queued cover reaches wmmaRefillToCycles
@@ -178,18 +185,22 @@ struct PassFeatureConfig {
         /// Mirrors ModuleOptions::EnableESM2: InsertWaitAlu runs, so the queue keeps its
         /// scoreboard (WaitAluTracker) and asks it where fillers and unplaced memory ops go.
         bool waitAluScoreboard = false;
+        /// Mirrors ModuleOptions::LoopBody. SingleStage: a prefetch group with a lead goes in
+        /// the load's window, ahead of the stage barrier, at any stage length. MultiStage: in
+        /// blocks with stages of 64 WMMAs or more, a vm_vsrc s_wait_alu of any count is held
+        /// to the barrier. Independent of the prefetch lead.
+        LoopBody loopBody = LoopBody::Unknown;
         /// Mirrors ModuleOptions::PrefetchLeadWmmas. A global prefetch is held until
         /// this many WMMA windows before the tensor_load it precedes, staggered over its
-        /// group; below 8 marks a single-stage loop (whole group at the load's window,
-        /// ahead of the stage barrier); 0 = off.
+        /// group (in a single-stage loop body, the whole group at the load's window); 0 = off.
         int prefetchLeadWmmas = 0;
         /// Mirrors ModuleOptions::PrefetchLeadCycles. When > 0 it replaces
         /// prefetchLeadWmmas in blocks with WMMAs: the lead in windows is
         /// ceil(cycles / the first WMMA's latency) - 2, at least 8 (StageWmmaCounter).
         int prefetchLeadCycles = 0;
         /// Mirrors ModuleOptions::PrefetchLeadMinStageWmmas. A basic block whose stages
-        /// (WMMAs / tensor_load groups) are shorter than this runs with no multi-stage
-        /// prefetch lead (8 or more); a single-stage lead (below 8) is kept.
+        /// (WMMAs / tensor_load groups) are shorter than this runs with no prefetch lead,
+        /// except in a single-stage loop body.
         int prefetchLeadMinStageWmmas = 64;
         /// Mirrors ModuleOptions::WarGateWmmas. WMMAs a ds_load waits before
         /// overwriting a vgpr a WMMA read (WmmaVgprSrcToDsWrite); <= 0 = derived.

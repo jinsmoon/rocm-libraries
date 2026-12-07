@@ -8176,12 +8176,16 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
           cloneList.append(rocisa.CloneSpec(name="InitCIterWmma",
                                             startLabel="label_LoopBeginL" + self.RAP_ITERN_SUFFIX))
       stinky_module_options["CloneList"] = cloneList
-      # Prefetch lead before its tensor_load, in WMMA windows. With HalfPLR the loop body holds
-      # three TDM stages: measured best ~25 when A is sub-byte and ~30 otherwise on gfx1250
-      # MAF (it was 40 while the hazard model delayed each prefetch by about 5 windows).
-      # Without it the body holds one stage, and a lead below 8 tells stinkytofu to issue
-      # the whole prefetch group in the tensor_load's window (temporary per-shape defaults).
-      # stinkytofu drops the lead itself where a stage has under 64 WMMAs (counted in the asm).
+      # With HalfPLR the loop body holds three TDM stages, else one. A single-stage body issues
+      # the whole prefetch group in the tensor_load's window; a multi-stage body holds vm_vsrc
+      # waits of any count to the barrier. Separate from the lead, which only places prefetches.
+      stinky_module_options["LoopBody"] = 2 if kernel["HalfPLR"] else 1
+      # Prefetch lead before its tensor_load, in WMMA windows. With HalfPLR: measured best ~25
+      # when A is sub-byte and ~30 otherwise on gfx1250 MAF (it was 40 while the hazard model
+      # delayed each prefetch by about 5 windows). Without it any lead above 0 does the same,
+      # since the group goes in the tensor_load's window (temporary per-shape defaults).
+      # stinkytofu drops the lead itself where a multi-stage body's stage has under 64 WMMAs
+      # (counted in the asm).
       stinky_module_options["PrefetchLeadWmmas"] = \
         4 if not kernel["HalfPLR"] else \
         25 if kernel["ProblemType"]["DataTypeA"].numBytes() < 1 else 30

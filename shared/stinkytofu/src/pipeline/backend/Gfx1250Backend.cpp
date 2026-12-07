@@ -228,6 +228,8 @@ bool buildGfx1250Pipeline(ModulePassManager& mpm, StinkyAsmModule& module, const
                 passFeatureConfig.dagFeatures.waitAluHoldStrictCount =
                     moduleOptions.EnableESM2 ? moduleOptions.WaitAluHoldStrictCount : -1;
                 passFeatureConfig.dagFeatures.waitAluScoreboard = moduleOptions.EnableESM2;
+                passFeatureConfig.dagFeatures.loopBody =
+                    static_cast<PassFeatureConfig::LoopBody>(moduleOptions.LoopBody);
                 passFeatureConfig.dagFeatures.prefetchLeadWmmas = moduleOptions.PrefetchLeadWmmas;
                 passFeatureConfig.dagFeatures.prefetchLeadCycles = moduleOptions.PrefetchLeadCycles;
                 passFeatureConfig.dagFeatures.prefetchLeadMinStageWmmas =

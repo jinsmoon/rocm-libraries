@@ -20,7 +20,8 @@ belongs with, so the rules below place it explicitly.
    barrier above it (`barrierWmmaThresholds_`).
    - Multi-stage loop body (tensilelite `HalfPLR`, 3 TDM stages): the k-th of n prefetches is
      held until window `load - lead + k * lead / n`.
-   - Single-stage loop body (lead < 8): the whole group is released at the load window.
+   - Single-stage loop body (`LoopBody` 1, tensilelite without `HalfPLR`): the whole group is
+     released at the load window.
      The stage barrier does not wait for the group. When both are ready, the barrier issues
      first.
    - With a lead set, prefetches have their own ready queue; they are not fillers and never
@@ -30,13 +31,14 @@ belongs with, so the rules below place it explicitly.
      the latency of the block's first WMMA after its operand-format override (8 for
      `v_wmma_scale_f32_16x16x128_f8f6f4`, 4 for its FP4 x FP4 form). The 2 windows are the
      distance the first prefetch lands beyond its lead (measured +2.0 to +2.8), because the stage
-     barrier's planned window stands in for the tensor_load's. Below 8 the scheduler would switch
-     to single-stage grouping, so the lead stays at 8 or more.
+     barrier's planned window stands in for the tensor_load's. The lead stays at 8 or more,
+     the floor kept from when a lead below 8 marked a single-stage loop body.
 2. **Wait-prone fillers** (`WaitAluHoldStrictCount`, only with ESM2, the only mode in which
    InsertWaitAlu runs). `WaitAluTracker` is InsertWaitAlu's
    own scoreboard (shared `stepInstruction()`, so the answers cannot diverge); `query(inst)`
    returns the `s_wait_alu` the pass would emit if `inst` issued next. A filler whose wait
-   would be strict (count ≤ N, and in multi-stage loops any `vm_vsrc` wait, which drains
+   would be strict (count ≤ N, and in multi-stage loops (`LoopBody` 2, blocks with stages of 64
+   WMMAs or more) any `vm_vsrc` wait, which drains
    older LDS reads whatever its count) is held until the two windows before the next
    `s_barrier_wait`. Not held when it is the last pending predecessor of real work, or when
    it feeds a prefetch's address.
@@ -66,7 +68,8 @@ is in [Scheduler tuning parameters](../user/scheduler-tuning-parameters.md). `st
 
 | ModuleOption | default | stinkytofu-opt flag | meaning |
 |---|---|---|---|
-| `PrefetchLeadWmmas` | 25 (KernelWriter: no HalfPLR 4; else 25 sub-byte A, 30 otherwise; a lead of 8 or more is dropped where a stage has < 64 WMMAs) | `--prefetch-lead-wmmas=N` | prefetch lead; < 8 = single-stage grouping; 0 = off |
+| `LoopBody` | 2 (KernelWriter: 2 with HalfPLR, else 1) | `--loop-body=N` | 1 = single-stage grouping; 2 = multi-stage `vm_vsrc` rule; 0 = neither |
+| `PrefetchLeadWmmas` | 25 (KernelWriter: no HalfPLR 4; else 25 sub-byte A, 30 otherwise; dropped where a stage has < 64 WMMAs, except in a single-stage loop body) | `--prefetch-lead-wmmas=N` | prefetch lead; 0 = off |
 | `PrefetchLeadCycles` | 0 (KernelWriter: the prefetch group's drain time with HalfPLR) | `--prefetch-lead-cycles=N` | > 0: the lead in cycles, replaces `PrefetchLeadWmmas` in blocks with WMMAs |
 | `WaitAluHoldStrictCount` | 2 | `--wait-alu-hold-strict-count=N` | strict-wait threshold; < 0 = no hold |
 | `DsSpread` | true | `--ds-spread` / `--no-ds-spread` | spread the region's ds_loads evenly over its WMMAs |
@@ -99,7 +102,7 @@ Findings behind the rules:
   chain is ready only a few windows before the tensor_load, and a prefetch issued there is
   worse than one grouped at the tensor_load. Lead 0 issues them mid-stage among the ds_loads,
   and the next WMMAs wait longer for their LDS data: MAB bf16 is 0.41% slower and MAB nvf4
-  0.63%. The single-stage grouping (lead below 8) is therefore kept at any stage length; it
+  0.63%. The single-stage grouping is therefore kept at any stage length; it
   brings MAB nvf4 level with develop and MAB bf16 to 0.25% behind.
 - An LDS-address swap (`v_xor`) issued while ds_loads still read the old address pays a
   `vm_vsrc` wait (about 100 cycles/iteration on medium mxf4). Moving it after the barrier

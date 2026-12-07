@@ -173,8 +173,8 @@ memory-address pairs under 8 cycles.
    stage (4x8 tile) shows the same band: good 15-30, bad at 10 and from 35. The cliff moved by about
    5 windows when the stage halved, so the lead is a time (about 130-290 cycles before the next
    tensor_load), not a fraction of the stage.
-3f. Single-stage prefetch hold. A prefetch group in a single-stage loop (lead below
-   `kSingleStageLeadBelow`) is held while `needsMoreInstsBeforeIssue` says its address VALUs'
+3f. Single-stage prefetch hold. A prefetch group in a single-stage loop (`LoopBody`
+   `SingleStage`) is held while `needsMoreInstsBeforeIssue` says its address VALUs'
    `va_vdst` is not yet hidden, as develop's hazard gate did. A group not ready by the stage
    barrier then lands after its tensor_load. The negative need-by skip of 3d applies to
    single-stage loops only. `unplacedMemWaitsOut` holds a VMEM load or unpinned prefetch the same

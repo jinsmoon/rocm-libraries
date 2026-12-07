@@ -908,10 +908,14 @@ class CDNA5ReadyQueue : public ReadyQueue {
     int blockPrefetchLead_ = 0;
     // Earliest WMMA count at which each prefetch may issue (blockPrefetchLead_).
     std::unordered_map<const StinkyInstruction*, int> prefetchEarliestWmma_;
-    // Single-stage loop body (tensilelite: no HalfPLR), signalled by a short prefetch lead.
+    // dagFeatures.loopBody is SingleStage (tensilelite: no HalfPLR); set in onInit.
+    bool singleStageBody_ = false;
+    // dagFeatures.loopBody is MultiStage (tensilelite: HalfPLR) and the block's stages have at
+    // least StageWmmaCounter::kVsrcAnyCountMinStageWmmas WMMAs; set in onInit.
+    bool vsrcAnyCount_ = false;
+    // Single-stage loop body with a prefetch lead: the whole group goes in the load's window.
     bool singleStageLoop() const {
-        const int lead = blockPrefetchLead_;
-        return lead > 0 && lead < StageWmmaCounter::kSingleStageLeadBelow;
+        return blockPrefetchLead_ > 0 && singleStageBody_;
     }
     // Issued now, `node` would cost an s_wait_alu: the scoreboard needs more instructions between
     // its address VALUs and it to hide the va_vdst wait. Only WMMAs are counted so far.
@@ -1007,9 +1011,7 @@ class CDNA5ReadyQueue : public ReadyQueue {
         if (strict < 0) return false;
         // Multi-stage loops: any vm_vsrc wait drains older LDS reads, so it is strict at any
         // count. Single-stage loops run ds_loads up to the barrier and keep the count rule.
-        const int lead = blockPrefetchLead_;
-        const bool vsrcAlways = lead >= StageWmmaCounter::kSingleStageLeadBelow;
-        const bool strictWait = (need.vmVsrc >= 0 && (vsrcAlways || need.vmVsrc <= strict)) ||
+        const bool strictWait = (need.vmVsrc >= 0 && (vsrcAnyCount_ || need.vmVsrc <= strict)) ||
                                 (need.vaVdst >= 0 && need.vaVdst <= strict);
         if (!strictWait || unblocksWork(node, 3) || feedsPrefetch(node, 2)) return false;
         for (int w : barrierWaitWindows_) {
@@ -3052,9 +3054,12 @@ void CDNA5ReadyQueue::onInit(IRList::iterator regionStart, IRList::iterator regi
         stage.add(*inst);
         if (!formWmma_ && isMatrixInstruction(*inst)) formWmma_ = inst;
     }
+    singleStageBody_ = feats.loopBody == PassFeatureConfig::LoopBody::SingleStage;
+    vsrcAnyCount_ = feats.loopBody == PassFeatureConfig::LoopBody::MultiStage &&
+                    !stage.shortStage(StageWmmaCounter::kVsrcAnyCountMinStageWmmas);
     blockPrefetchLead_ =
         stage.effectiveLead(stage.requestedLead(feats.prefetchLeadWmmas, feats.prefetchLeadCycles),
-                            feats.prefetchLeadMinStageWmmas);
+                            feats.prefetchLeadMinStageWmmas, singleStageBody_);
     waitAlu_ =
         feats.waitAluScoreboard || feats.waitAluHoldStrictCount >= 0
             ? std::make_unique<WaitAluTracker>(

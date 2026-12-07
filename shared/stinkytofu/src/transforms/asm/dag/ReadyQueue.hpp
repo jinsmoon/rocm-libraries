@@ -48,17 +48,24 @@ namespace dag {
 struct RegionDAG;
 
 // WMMAs per TDM stage of a basic block: WMMAs / tensor_load groups (a group ends at a WMMA).
-// A stage under minStageWmmas (PrefetchLeadMinStageWmmas) has no room for a multi-stage
-// prefetch lead, so the block runs as if PrefetchLeadWmmas = 0. A single-stage lead only
-// groups the prefetches in the tensor_load's window and needs no room, so a short stage keeps
-// it. Blocks without WMMAs or tensor_loads keep any lead.
+// A stage under minStageWmmas (PrefetchLeadMinStageWmmas) has no room for a prefetch lead, so
+// the block runs as if PrefetchLeadWmmas = 0. A single-stage loop body (LoopBody) only groups
+// the prefetches in the tensor_load's window and needs no room, so a short stage keeps its
+// lead. Blocks without WMMAs or tensor_loads keep any lead.
 //
 // A lead given in cycles (PrefetchLeadCycles) becomes windows of the block's first WMMA
 // (its latency after the operand-format override), minus kLeadPlacementWindows, at least
-// kSingleStageLeadBelow. A block without WMMAs keeps the lead in windows.
+// kMinCycleLeadWindows. A block without WMMAs keeps the lead in windows.
 struct StageWmmaCounter {
-    // A lead below this marks a single-stage loop body (tensilelite: no HalfPLR).
-    static constexpr int kSingleStageLeadBelow = 8;
+    // Smallest lead a lead in cycles turns into. It kept the lead out of the range that once
+    // marked a single-stage loop body; LoopBody marks that now, and the floor only keeps the
+    // generated assembly as it was.
+    static constexpr int kMinCycleLeadWindows = 8;
+    // A multi-stage loop body puts an s_wait_alu vm_vsrc of any count behind the barrier only
+    // in blocks with stages of at least this many WMMAs: the blocks that kept their prefetch
+    // lead under the default PrefetchLeadMinStageWmmas. Fixed, so the prefetch knobs do not
+    // move vm_vsrc waits.
+    static constexpr int kVsrcAnyCountMinStageWmmas = 64;
     // The first prefetch of a group lands about this many windows beyond its lead: the
     // tensor_load issues after the stage barrier whose planned window stands in for it.
     // NOTE: this is a correction for that mismatch between the lead the placement is given and
@@ -84,11 +91,13 @@ struct StageWmmaCounter {
     int requestedLead(int leadWmmas, int leadCycles) const {
         if (leadCycles <= 0 || wmmaCycles <= 0) return leadWmmas;
         const int windows = (leadCycles + wmmaCycles - 1) / wmmaCycles - kLeadPlacementWindows;
-        return std::max(windows, kSingleStageLeadBelow);
+        return std::max(windows, kMinCycleLeadWindows);
     }
-    int effectiveLead(int lead, int minStageWmmas) const {
-        const bool shortStage = groups > 0 && wmmas > 0 && wmmas < minStageWmmas * groups;
-        return lead >= kSingleStageLeadBelow && shortStage ? 0 : lead;
+    bool shortStage(int minStageWmmas) const {
+        return groups > 0 && wmmas > 0 && wmmas < minStageWmmas * groups;
+    }
+    int effectiveLead(int lead, int minStageWmmas, bool singleStageBody) const {
+        return !singleStageBody && shortStage(minStageWmmas) ? 0 : lead;
     }
 };
 

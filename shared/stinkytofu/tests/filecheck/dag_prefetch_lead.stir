@@ -1,8 +1,8 @@
-# RUN: %stinkytofu-opt --arch gfx1250 %s --StinkyBuildImplicitDependencyPass --StinkyDAGSchedulerPass --prefetch-lead-wmmas=2 --prefetch-lead-min-stage-wmmas=0 --print-output
+# RUN: %stinkytofu-opt --arch gfx1250 %s --StinkyBuildImplicitDependencyPass --StinkyDAGSchedulerPass --loop-body=1 --prefetch-lead-wmmas=2 --prefetch-lead-min-stage-wmmas=0 --print-output
 #
 # PrefetchLeadWmmas: a prefetch is held until shortly before the tensor_load it precedes.
-# The load's window is its barrier's planned window (9 here). A lead below 8 marks a
-# single-stage loop: the prefetch group is released at the load window, and the barrier
+# The load's window is its barrier's planned window (9 here). In a single-stage loop body
+# (LoopBody 1) the prefetch group is released at the load window, and the barrier
 # issues before it. Without the lead it issues once its address VALUs are 32 cycles old
 # (5 WMMAs; dag_prefetch_lead_off.stir).
 

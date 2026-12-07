@@ -1425,7 +1425,7 @@ TEST_F(DAGSchedulerPassTest, PrefetchLeadKeepsClearOfAnotherMovementsTensorLoad)
 }
 
 // PrefetchLeadCycles: windows of the block's first WMMA (after its operand-format override),
-// minus the 2-window placement offset, at least the single-stage threshold 8. Off (0) or a
+// minus the 2-window placement offset, at least kMinCycleLeadWindows (8). Off (0) or a
 // block without WMMAs keeps PrefetchLeadWmmas.
 TEST_F(DAGSchedulerPassTest, PrefetchLeadCyclesUsesFirstWmmaLatency) {
     dag::StageWmmaCounter f8;
@@ -1438,8 +1438,25 @@ TEST_F(DAGSchedulerPassTest, PrefetchLeadCyclesUsesFirstWmmaLatency) {
     EXPECT_EQ(f8.requestedLead(25, 0), 25);
     EXPECT_EQ(f8.requestedLead(25, 401), 49);  // ceil(401 / 8) - 2
     EXPECT_EQ(f4.requestedLead(25, 401), 99);  // ceil(401 / 4) - 2
-    EXPECT_EQ(f8.requestedLead(25, 40), 8);    // ceil(40 / 8) - 2 = 3, kept multi-stage
+    EXPECT_EQ(f8.requestedLead(25, 40), 8);    // ceil(40 / 8) - 2 = 3, raised to the floor
     EXPECT_EQ(none.requestedLead(25, 401), 25);
+}
+
+// A short stage drops the lead unless the loop body is single-stage, whatever the lead's value:
+// the lead no longer tells the loop body apart.
+TEST_F(DAGSchedulerPassTest, ShortStageDropsLeadByLoopBodyNotLeadValue) {
+    dag::StageWmmaCounter stage;
+    stage.add(*createMovableTensorLoad(bb, /*src0Reg=*/40, /*src1Reg=*/44, /*ldsToken=*/0));
+    for (int i = 0; i < 30; ++i)
+        stage.add(*createWmmaScaleF8(/*destStart=*/1000 + i * 16, /*src0Start=*/3000 + i * 16));
+    ASSERT_TRUE(stage.shortStage(64));
+    ASSERT_FALSE(stage.shortStage(30));
+
+    for (int lead : {4, 25}) {
+        EXPECT_EQ(stage.effectiveLead(lead, 64, /*singleStageBody=*/true), lead);
+        EXPECT_EQ(stage.effectiveLead(lead, 64, /*singleStageBody=*/false), 0);
+        EXPECT_EQ(stage.effectiveLead(lead, 30, /*singleStageBody=*/false), lead);
+    }
 }
 
 // Same overlap as above, with DsSpread on. The after barrier lands on the parent WMMA, so the
