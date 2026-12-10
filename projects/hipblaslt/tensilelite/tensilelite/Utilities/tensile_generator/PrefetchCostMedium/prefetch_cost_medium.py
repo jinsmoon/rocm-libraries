@@ -1,0 +1,410 @@
+#!/usr/bin/env python3
+# Copyright Advanced Micro Devices, Inc., or its affiliates.
+# SPDX-License-Identifier: MIT
+"""Cost and benefit of the gfx1250 GL2 prefetches on the medium perf kernels.
+
+Each kernel config builds one medium perf kernel three ways in one Tensile client run (one
+ForkParameters group):
+  ref    PrefetchGL2 2 (the perf YAML)               = base + cost - benefit
+  probe  PrefetchGL2 2, Gl2PrefetchProbe 1           = base + cost
+  pgl0   PrefetchGL2 0, Gl2PrefetchProbe 0           = base
+The probe keeps every prefetch instruction and its schedule but sets the address increment to 0:
+every prefetch fetches the lines of the first one again (GL2 hits), so it brings no tile ahead.
+Gl2PrefetchProbe 0 changes nothing; it only tags the pgl0 kernel name (_STP_Gl2PrefetchProbe0).
+Measurement: the perf YAML's settings, RotatingBufferSize 1024 for every kernel, forward and
+reverse order, rounds 1+ (round 0 dropped).
+
+  make                   write configs/<kernel>.yaml and configs/<kernel>_rev.yaml (CPU)
+  check   [NAME ...]     Tensile --cpu-only per fwd config: three kernels, probe == ref in the main
+                         loop, pgl0 without prefetches in it (CPU)
+  build   [NAME ...]     Tensile --build-only for every config not built yet (no GPU run)
+  status                 state of every config: pending, built, done, failed
+  run     [NAME ...]     one client launch per named config; no name = the next pending one
+  collect                per kernel: cost, benefit and net of the prefetches
+
+A NAME is a kernel (both its configs) or one config (<kernel> or <kernel>_rev).
+The client always uses device 0 of what it sees: choose the GPU with ROCR_VISIBLE_DEVICES (or
+HIP_VISIBLE_DEVICES) before calling run. This script does not check who else uses the GPU.
+Stop run with Ctrl-C or SIGTERM: the signal is passed to the client and run waits for it to exit.
+
+See README.md.
+"""
+import argparse
+import csv
+import difflib
+import os
+import pathlib
+import re
+import signal
+import statistics
+import subprocess
+import sys
+import time
+
+import yaml
+
+HERE = pathlib.Path(__file__).resolve().parent
+TENSILE_DIR = HERE.parents[2]  # .../tensilelite/tensilelite
+TENSILE = TENSILE_DIR / "bin" / "Tensile"
+CLIENT = TENSILE_DIR.parent / "build_tmp" / "tensilelite" / "client" / "tensilelite-client"
+CONFIGS = HERE / "configs"
+PERF = HERE.parent / "perf_yamls" / "gfx1250" / "medium"
+
+KERNELS = ["bbs_tn_medium", "f8_tn_medium", "mxf4_tn_medium"]
+VARIANTS = [{"PrefetchGL2": 2},
+            {"PrefetchGL2": 2, "StinkyTofuParameters": {"Gl2PrefetchProbe": 1}},
+            {"PrefetchGL2": 0, "StinkyTofuParameters": {"Gl2PrefetchProbe": 0}}]
+TAGS = {"_STP_Gl2PrefetchProbe1": "probe", "_STP_Gl2PrefetchProbe0": "pgl0"}
+# Settings that differ from the perf YAMLs: rounds 1..3 are used (round 0 is dropped), one result
+# row per round, every solution printed, no validation, and the same rotating buffer for every
+# kernel (the bbs and mxf4 perf YAMLs use 1024 MB; f8 has none).
+OVERRIDES = {"NumBenchmarks": 4, "CSVMergeSameProblemID": False, "PrintWinnersOnly": False,
+             "NumElementsToValidate": 0, "NumElementsToValidateWinner": 0,
+             "SkipSlowSolutionRatio": 0.0, "KeepBuildTmp": False, "RotatingBufferSize": 1024}
+
+
+def load(path):
+    return yaml.load(open(path), Loader=yaml.CSafeLoader)
+
+
+def cmd_make(a):
+    CONFIGS.mkdir(exist_ok=True)
+    for name in KERNELS:
+        perf = load(PERF / f"{name}.yaml")
+        gp = dict(perf["GlobalParameters"], **OVERRIDES)
+        problem_type, group = perf["BenchmarkProblems"][0]
+        pgl = [f["PrefetchGL2"] for f in group["ForkParameters"] if "PrefetchGL2" in f]
+        if pgl != [[2]]:
+            raise SystemExit(f"{name}: expected PrefetchGL2 [2] in the perf YAML, found {pgl}")
+        if any("Groups" in f or "StinkyTofuParameters" in f for f in group["ForkParameters"]):
+            raise SystemExit(f"{name}: the perf YAML already has Groups or StinkyTofuParameters")
+        forks = [f for f in group["ForkParameters"] if "PrefetchGL2" not in f]
+        head = (f"# GL2 prefetch cost/benefit: perf_yamls/gfx1250/medium/{name}.yaml with ref, probe, pgl0\n"
+                f"# (see README.md); settings: the perf YAML's, with {sorted(OVERRIDES)} overridden.\n")
+        for suffix, variants in (("", VARIANTS), ("_rev", VARIANTS[::-1])):
+            group["ForkParameters"] = forks + [{"Groups": [variants]}]
+            config = {"GlobalParameters": gp, "BenchmarkProblems": [[problem_type, group]]}
+            order = "fwd: ref, probe, pgl0" if not suffix else "rev: pgl0, probe, ref"
+            text = head + f"# Order {order}.\n" + yaml.safe_dump(config, sort_keys=False, width=120)
+            (CONFIGS / f"{name}{suffix}.yaml").write_text(text)
+        print(f"{name}: configs/{name}.yaml, configs/{name}_rev.yaml")
+
+
+def config_names(selected=()):
+    """Config names (<kernel>, <kernel>_rev) in run order: KERNELS order, fwd then rev. A
+    selected name is a kernel (both its configs) or one config."""
+    every = [k + s for k in KERNELS for s in ("", "_rev")]
+    if not selected:
+        return every
+    picked = []
+    for n in selected:
+        group = [n, n + "_rev"] if n in KERNELS else [n] if n in every else None
+        if group is None:
+            raise SystemExit(f"unknown kernel or config: {n}")
+        picked += [c for c in group if c not in picked]
+    return picked
+
+
+def names(selected):
+    """Kernel names (for check and collect)."""
+    unknown = set(selected) - set(KERNELS)
+    if unknown:
+        raise SystemExit(f"unknown kernels: {sorted(unknown)}")
+    return list(selected) or KERNELS
+
+
+def label(solution):
+    return next((lab for tag, lab in TAGS.items() if solution.endswith(tag)), "ref")
+
+
+def asm_of(out):
+    return sorted(out.glob("1_BenchmarkProblems/*/00_Final/caches/*/source/build_tmp/SOURCE/"
+                           "assembly/*.s"))
+
+
+LABEL = re.compile(r"label_[A-Za-z0-9]+_[A-Za-z0-9=_-]+")
+GLOBL = re.compile(r"^\.globl (\S+)$", re.M)
+PREFETCH = re.compile(r"^\s*(global|flat)_prefetch_b8\b", re.M)
+
+
+def main_loop(lines):
+    begin = lines.index("label_LoopBeginL:")
+    end = next(i for i in range(begin, len(lines)) if re.match(r"label_LoopEndL\b", lines[i]))
+    return lines[begin:end]
+
+
+def cmd_check(a):
+    out_root = pathlib.Path(a.out).resolve()
+    bad = 0
+    for name in names(a.names):
+        out = out_root / name
+        if not out.exists():
+            out_root.mkdir(parents=True, exist_ok=True)
+            with open(out_root / f"{name}.log", "w") as fh:
+                # --global-parameters takes several values, so it goes after the positionals.
+                subprocess.run([sys.executable, str(TENSILE), "--cpu-only", "--gpu-targets", "gfx1250",
+                                str(CONFIGS / f"{name}.yaml"), str(out),
+                                "--global-parameters", "KeepBuildTmp=True"],
+                               stdout=fh, stderr=subprocess.STDOUT, cwd=TENSILE_DIR.parent)
+        # .s file names are hashed; the full kernel name (with the _STP_ tag) is on the .globl line.
+        texts = {}
+        for f in asm_of(out):
+            text = f.read_text()
+            kname = GLOBL.search(text).group(1)
+            texts[label(kname)] = LABEL.sub("label_X", text.replace(kname, "K")).splitlines()
+        if sorted(texts) != ["pgl0", "probe", "ref"] or len(asm_of(out)) != 3:
+            print(f"BAD {name}: expected the kernels ref, probe and pgl0, found {len(asm_of(out))} .s "
+                  f"({sorted(texts)})")
+            bad += 1
+            continue
+        ref, probe, pgl0 = texts["ref"], texts["probe"], texts["pgl0"]
+        changed = [l for l in difflib.unified_diff(ref, probe, n=0, lineterm="")
+                   if l[:1] in "+-" and not l.startswith(("+++", "---"))]
+        increments = [l for l in changed if "GL2PrefetchInc" in l]
+        others = [l for l in changed if "GL2PrefetchInc" not in l]
+        problems = []
+        if main_loop(ref) != main_loop(probe):
+            problems.append("probe main loop differs from ref")
+        if not increments:
+            problems.append("probe has the same address increment as ref")
+        # Every kernel starts with one global_prefetch_b8 of address 0 (label_ASM_Start), PrefetchGL2
+        # or not: look for the GL2 prefetches in the main loop.
+        if not PREFETCH.search("\n".join(main_loop(ref))):
+            problems.append("ref has no prefetch in the main loop")
+        if PREFETCH.search("\n".join(main_loop(pgl0))):
+            problems.append("pgl0 has prefetches in the main loop")
+        bad += bool(problems)
+        print(f"{'BAD' if problems else 'OK '} {name}: probe vs ref outside the main loop: "
+              f"{len(increments)} increment lines, {len(others)} other lines"
+              + "".join(f"\n      {l}" for l in others) + "".join(f"\n    {p}" for p in problems))
+    sys.exit(1 if bad else 0)
+
+
+def log(msg):
+    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+def patch_ini(src, results):
+    over = {"results-file": str(results), "device-idx": "0"}
+    out = []
+    for line in src.read_text().splitlines():
+        key = line.split("=", 1)[0]
+        if key == "no-results-file":
+            continue
+        out.append(f"{key}={over.pop(key)}" if key in over else line)
+    return "\n".join(out + [f"{k}={v}" for k, v in over.items()]) + "\n"
+
+
+def built(run_dir):
+    return any((run_dir / "build").glob("1_BenchmarkProblems/*/00_Final/**/TensileLibrary*.co"))
+
+
+def state(run_dir):
+    """pending (not built), built, done, failed (client exit != 0)."""
+    exit_file = run_dir / "exit_code"
+    if exit_file.is_file():
+        return "done" if exit_file.read_text().strip() == "0" else "failed"
+    return "built" if built(run_dir) else "pending"
+
+
+def cmd_build(a):
+    out_root = pathlib.Path(a.out).resolve()
+    todo = [c for c in config_names(a.names) if not built(out_root / c)]
+    log(f"{len(todo)} config(s) to build")
+    failed = []
+    for name in todo:
+        run_dir = out_root / name
+        run_dir.mkdir(parents=True, exist_ok=True)
+        log(f"{name}: Tensile --build-only")
+        with open(run_dir / "build.log", "w") as fh:
+            rc = subprocess.run([sys.executable, str(TENSILE), "--build-only", str(CONFIGS / f"{name}.yaml"),
+                                 str(run_dir / "build")], stdout=fh, stderr=subprocess.STDOUT,
+                                cwd=TENSILE_DIR.parent).returncode
+        if rc != 0 or not built(run_dir):
+            log(f"{name}: build FAILED (rc {rc}), see {run_dir / 'build.log'}")
+            failed.append(name)
+    if failed:
+        raise SystemExit(f"build failed: {failed}")
+
+
+def cmd_status(a):
+    out_root = pathlib.Path(a.out).resolve()
+    counts = {}
+    for name in config_names():
+        st = state(out_root / name)
+        counts[st] = counts.get(st, 0) + 1
+        print(f"{name:40} {st}")
+    print("  ".join(f"{k} {v}" for k, v in sorted(counts.items())))
+
+
+def move_stale(run_dir):
+    stale = run_dir / f"stale-{time.strftime('%Y%m%d-%H%M%S')}"
+    stale.mkdir()
+    for f in ("exit_code", "client.log", "results.csv", "ClientParameters.ini"):
+        if (run_dir / f).exists():
+            (run_dir / f).rename(stale / f)
+    return stale
+
+
+def cmd_run(a):
+    out_root = pathlib.Path(a.out).resolve()
+    client = pathlib.Path(a.client).resolve()
+    if not client.is_file():
+        raise SystemExit(f"client not found: {client} (build it, or pass --client)")
+    if a.names:
+        todo = config_names(a.names)
+    else:
+        pending = [c for c in config_names() if state(out_root / c) in ("pending", "built")]
+        if not pending:
+            log("nothing left: every config is done or failed (see status)")
+            return
+        todo = pending[:1]
+    env = dict(os.environ, HSA_HOTSWAP_DISABLE="1")
+    env["LD_LIBRARY_PATH"] = os.pathsep.join(p for p in (str(client.parent.parent),
+                                                         os.environ.get("LD_LIBRARY_PATH", "")) if p)
+    # SIGINT/SIGTERM go to the client and the wait goes on until it exits. subprocess.run would
+    # SIGKILL the client on any exception in the wait, and Python's default SIGTERM would orphan it.
+    client_proc, stop = None, []
+
+    def forward(sig, _frame):
+        stop.append(sig)
+        if client_proc is not None:
+            client_proc.send_signal(sig)
+
+    signal.signal(signal.SIGINT, forward)
+    signal.signal(signal.SIGTERM, forward)
+    for name in todo:
+        if stop:
+            break
+        run_dir = out_root / name
+        if state(run_dir) == "done":
+            log(f"{name}: done, skipped")
+            continue
+        if not built(run_dir):
+            log(f"STOP: {name} is not built (run build first)")
+            sys.exit(2)
+        if (run_dir / "exit_code").is_file():  # an earlier launch failed: keep it
+            log(f"{name}: earlier launch moved to {move_stale(run_dir).name}")
+        inis = sorted((run_dir / "build").glob("1_BenchmarkProblems/*/00_Final/**/ClientParameters.ini"))
+        if len(inis) != 1:
+            log(f"STOP: {name}: expected one ClientParameters.ini, found {len(inis)}")
+            sys.exit(2)
+        ini = run_dir / "ClientParameters.ini"
+        ini.write_text(patch_ini(inis[0], run_dir / "results.csv"))
+        log(f"{name}: client")
+        with open(run_dir / "client.log", "w") as fh:
+            client_proc = subprocess.Popen([str(client), "--config-file", str(ini)], env=env,
+                                           stdout=fh, stderr=subprocess.STDOUT)
+            if stop:  # signal between the check above and the launch
+                client_proc.send_signal(stop[0])
+            rc = client_proc.wait()
+            client_proc = None
+        if rc < 0:  # stopped by a signal: no exit_code, so the config stays built and runs again
+            log(f"STOP: {name}: client stopped by signal {-rc}, outputs moved to "
+                f"{move_stale(run_dir).name}")
+            sys.exit(128 - rc)
+        (run_dir / "exit_code").write_text(f"{rc}\n")
+        log(f"{name}: exit {rc}")
+        if rc != 0:
+            log(f"STOP: client exited {rc}, see {run_dir / 'client.log'}. Report; do not retry.")
+            sys.exit(rc)
+    if stop:
+        log(f"STOP: signal {stop[0]}, no further config launched")
+        sys.exit(128 + stop[0])
+    left = sum(state(out_root / c) in ("pending", "built") for c in config_names())
+    log(f"{left} config(s) left")
+
+
+HEADER = "run,problem-progress,solution-progress,"
+# Each metric is a time ratio - 1 in %, + = the prefetches cost / bring / win that much.
+METRICS = {"cost_pct": ("probe", "pgl0"),     # probe / pgl0 - 1: time the prefetches add
+           "benefit_pct": ("probe", "ref"),   # probe / ref - 1: time their distance saves
+           "net_pct": ("pgl0", "ref")}        # pgl0 / ref - 1: what PrefetchGL2 2 wins over 0
+
+
+def client_rows(path):
+    lines = path.read_text().splitlines()
+    start = next((i for i, l in enumerate(lines) if l.startswith(HEADER)), None)
+    if start is None:
+        raise SystemExit(f"{path}: no client CSV header")
+    cols = lines[start].split(",")
+    return [dict(zip(cols, next(csv.reader([l])))) for l in lines[start + 1:]
+            if re.match(r"^\d+,\d+/\d+,\d+/\d+,", l)]
+
+
+def cmd_collect(a):
+    out_root = pathlib.Path(a.out).resolve()
+    rows, summary = [], []
+    for name in names(a.names):
+        per_order = {}
+        for suffix in ("", "_rev"):
+            if state(out_root / (name + suffix)) != "done":
+                continue
+            log_path = out_root / (name + suffix) / "client.log"
+            by_run = {}
+            for r in client_rows(log_path):
+                by_run.setdefault(int(r["run"]), {})[label(r["solution"])] = float(r["time-us"])
+            order = "rev" if suffix else "fwd"
+            for run, t in sorted(by_run.items()):
+                if set(t) != {"ref", "probe", "pgl0"}:
+                    raise SystemExit(f"{log_path}: run {run} has {sorted(t)}")
+                pct = {m: (t[x] / t[y] - 1) * 100 for m, (x, y) in METRICS.items()}
+                rows.append({"kernel": name, "order": order, "run": run, "ref_us": t["ref"],
+                             "probe_us": t["probe"], "pgl0_us": t["pgl0"],
+                             **{m: round(v, 3) for m, v in pct.items()}, "used": run >= 1})
+                if run >= 1:
+                    per_order.setdefault(order, []).append(pct)
+        if not per_order:
+            continue
+        for metric in METRICS:
+            both = [p[metric] for v in per_order.values() for p in v]
+            med = statistics.median(both)
+            same = all(s > 0 for s in both) or all(s < 0 for s in both)
+            fr = {k: round(statistics.median(p[metric] for p in v), 3) for k, v in per_order.items()}
+            verdict = "difference" if same and abs(med) >= 0.5 else "within noise"
+            if len(per_order) < 2:
+                verdict += " (one order only)"
+            summary.append({"kernel": name, "metric": metric, "fwd_median_pct": fr.get("fwd", ""),
+                            "rev_median_pct": fr.get("rev", ""), "median_pct": round(med, 3),
+                            "rounds": len(both), "min_pct": round(min(both), 3),
+                            "max_pct": round(max(both), 3), "same_sign": same, "verdict": verdict})
+    if not summary:
+        raise SystemExit(f"no finished config under {out_root}")
+    for fname, data in (("rounds.csv", rows), ("summary.csv", summary)):
+        with open(out_root / fname, "w", newline="") as fh:
+            w = csv.DictWriter(fh, list(data[0]))
+            w.writeheader()
+            w.writerows(data)
+    w = max(len(s["kernel"]) for s in summary)
+    for s in summary:
+        print(f"{s['kernel']:{w}}  {s['metric']:12}  fwd {s['fwd_median_pct']:>7}  rev {s['rev_median_pct']:>7}  "
+              f"median {s['median_pct']:>7}  [{s['min_pct']}, {s['max_pct']}]  {s['verdict']}")
+    print(f"-> {out_root / 'summary.csv'}, {out_root / 'rounds.csv'}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("make")
+    p = sub.add_parser("check")
+    p.add_argument("names", nargs="*")
+    p.add_argument("--out", default="check")
+    p = sub.add_parser("build")
+    p.add_argument("names", nargs="*")
+    p.add_argument("--out", default="results")
+    p = sub.add_parser("status")
+    p.add_argument("--out", default="results")
+    p = sub.add_parser("run")
+    p.add_argument("names", nargs="*", help="kernels or configs; none = the next pending config")
+    p.add_argument("--out", default="results")
+    p.add_argument("--client", default=str(CLIENT))
+    p = sub.add_parser("collect")
+    p.add_argument("names", nargs="*")
+    p.add_argument("--out", default="results")
+    a = ap.parse_args()
+    {"make": cmd_make, "check": cmd_check, "build": cmd_build, "status": cmd_status, "run": cmd_run,
+     "collect": cmd_collect}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()
