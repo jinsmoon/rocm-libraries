@@ -1,5 +1,6 @@
 from ..Component import GL2Prefetch
 from ..Common import INDEX_CHARS
+from ..Common.GlobalParameters import globalParameters
 from typing import Mapping, Optional
 from rocisa.code import Module, Label
 from rocisa.instruction import SMulI32, SAddU64, VMovB32, VAddU32, VAddCOU32, \
@@ -143,6 +144,26 @@ class GL2PrefetchLoad(GL2Prefetch):
         """Vgprs per GL2PrefetchAddr{tc}_{i}: a 32-bit offset in SAddr mode, else a 64-bit address."""
         return 1 if GL2PrefetchLoad.useSAddr(kernel) else 2
 
+    @staticmethod
+    def costProbe(kernel: Mapping) -> bool:
+        """Experiment only: Gl2PrefetchProbe 1 sets the address increment to 0.
+
+        Every prefetch then fetches the lines of the first one again, which stay in GL2: the
+        kernel keeps the prefetch instructions, their schedule and their GL2 requests, but the
+        prefetches bring no tile ahead of its tensor_load. Read like the StinkyTofu module options:
+        GlobalParameters StinkyTofuModuleOptions, then the kernel's StinkyTofuParameters.
+        """
+        opts = dict(globalParameters.get("StinkyTofuModuleOptions") or {})
+        opts.update(kernel.get("_StinkyTofuParameters") or {})
+        return bool(opts.get("Gl2PrefetchProbe"))
+
+    @classmethod
+    def incrementImm(cls, kernel: Mapping, value: int) -> int | str:
+        """value, or for costProbe a 0 of the same encoded size: lit(0) where value is a literal."""
+        if not cls.costProbe(kernel):
+            return value
+        return 0 if -16 <= value <= 64 else "lit(0)"
+
     def clearIncrement(self, writer: "KernelWriterAssembly", kernel: Mapping, tp: Mapping) -> Module:
         """Zero the addr increment if SCC is set."""
         mod = Module()
@@ -258,6 +279,7 @@ class GL2PrefetchLoad(GL2Prefetch):
         if tc.startswith("MX"):
             mxTile = mxFreeTile(kernel, tc)
             kBytes = round(kernel["DepthU"] // kernel["ProblemType"][f"MXBlock{subTc}"] * bpe)
+            kBytes = self.incrementImm(kernel, kBytes)
             if mxTile > 1:
                 # 1D inc = Size * (DepthU/MXBlock) * bpe. 2D K-row pitch is
                 # ceil(Size/MXBlockFree), as in calculateStartAddr; without it
@@ -272,15 +294,15 @@ class GL2PrefetchLoad(GL2Prefetch):
         elif tp.get("isSwizzledTDM"):
             # One DepthU step of a swizzled tensor spans MI*DepthU contiguous elements.
             swizzleMi: int = tp["gl2SwizzleMi"]
-            mod.add(SMovB32(dst=sgpr(incName), src=round(swizzleMi * du * bpe), \
+            mod.add(SMovB32(dst=sgpr(incName), src=self.incrementImm(kernel, round(swizzleMi * du * bpe)), \
                 comment=f"swizzled-TDM addr increment = MI({swizzleMi}) * DepthU({du}) * bpe({bpe})"))
             if is64:
                 mod.add(SMovB32(dst=sgpr(f"{incName}+1"), src=0, comment="addr increment hi"))
             return mod
         elif tp["tlu"]:
-            src0, src1 = writer.strideRef(subTc, 3), round(du * bpe)
+            src0, src1 = writer.strideRef(subTc, 3), self.incrementImm(kernel, round(du * bpe))
         else:
-            mod.add(SMovB32(dst=sgpr(incName), src=round(du * bpe), comment="addr increment"))
+            mod.add(SMovB32(dst=sgpr(incName), src=self.incrementImm(kernel, round(du * bpe)), comment="addr increment"))
             if is64:
                 mod.add(SMovB32(dst=sgpr(f"{incName}+1"), src=0, comment="addr increment hi"))
             return mod
