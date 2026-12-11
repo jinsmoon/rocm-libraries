@@ -33,6 +33,10 @@ reverse order, rounds 1+ (round 0 dropped).
   status                 state of every config: pending, built, done, failed
   run     [NAME ...]     one client launch per named config; no name = the next pending one
   collect                per kernel and placement: cost (code + prefetch), benefit, net, gain
+  pmc     KERNEL...      GL2 counters of every kernel of the built fwd config, one rocprofv3 run
+                         per KERNEL (one client process per counter pass; two passes by default)
+  att     KERNEL LABEL...  thread trace (ATT) of one dispatch per LABEL, one rocprofv3 run per LABEL,
+                         then att_loop.py over every traced LABEL of KERNEL
 
 A NAME is a kernel (both its configs) or one config (<kernel> or <kernel>_rev).
 The client always uses device 0 of what it sees: choose the GPU with ROCR_VISIBLE_DEVICES (or
@@ -47,7 +51,9 @@ import difflib
 import os
 import pathlib
 import re
+import shutil
 import signal
+import sqlite3
 import statistics
 import subprocess
 import sys
@@ -282,8 +288,8 @@ def log(msg):
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
-def patch_ini(src, results):
-    over = {"results-file": str(results), "device-idx": "0"}
+def patch_ini(src, results, extra=None):
+    over = dict(extra or {}, **{"results-file": str(results), "device-idx": "0"})
     out = []
     for line in src.read_text().splitlines():
         key = line.split("=", 1)[0]
@@ -344,6 +350,13 @@ def move_stale(run_dir):
     return stale
 
 
+def client_env(client):
+    env = dict(os.environ, HSA_HOTSWAP_DISABLE="1")
+    env["LD_LIBRARY_PATH"] = os.pathsep.join(p for p in (str(client.parent.parent),
+                                                         os.environ.get("LD_LIBRARY_PATH", "")) if p)
+    return env
+
+
 def cmd_run(a):
     out_root = pathlib.Path(a.out).resolve()
     client = pathlib.Path(a.client).resolve()
@@ -357,9 +370,7 @@ def cmd_run(a):
             log("nothing left: every config is done or failed (see status)")
             return
         todo = pending[:1]
-    env = dict(os.environ, HSA_HOTSWAP_DISABLE="1")
-    env["LD_LIBRARY_PATH"] = os.pathsep.join(p for p in (str(client.parent.parent),
-                                                         os.environ.get("LD_LIBRARY_PATH", "")) if p)
+    env = client_env(client)
     # SIGINT/SIGTERM go to the client and the wait goes on until it exits. subprocess.run would
     # SIGKILL the client on any exception in the wait, and Python's default SIGTERM would orphan it.
     client_proc, stop = None, []
@@ -488,6 +499,216 @@ def cmd_collect(a):
     print(f"-> {out_root / 'summary.csv'}, {out_root / 'rounds.csv'}")
 
 
+def rocprofv3():
+    path = os.pathsep.join(p for p in (os.path.join(os.environ.get("ROCM_PATH", ""), "bin"),
+                                       os.environ.get("PATH", "")) if p)
+    found = shutil.which("rocprofv3", path=path)
+    if not found:
+        raise SystemExit("rocprofv3 not found (ROCM_PATH/bin, PATH)")
+    return found
+
+
+def kernel_names(results, kernel):
+    """{label: kernel name} of the kernels of KERNEL's built fwd config (KernelNameMin, which is
+    the code object symbol)."""
+    files = sorted((results / kernel / "build").glob("1_BenchmarkProblems/*/Data/*.yaml"))
+    found = {}
+    for f in files:
+        for name in re.findall(r"KernelNameMin: (Cijk_\S+)", f.read_text()):
+            found.setdefault(label(name), set()).add(name)
+    if sorted(found) != sorted(LABELS) or any(len(v) != 1 for v in found.values()):
+        raise SystemExit(f"{kernel}: expected one kernel per label in {results / kernel / 'build'}, "
+                         f"found { {k: len(v) for k, v in found.items()} } (build it first)")
+    return {lab: v.pop() for lab, v in found.items()}
+
+
+def build_ini(results, kernel):
+    inis = sorted((results / kernel / "build").glob("1_BenchmarkProblems/*/00_Final/**/ClientParameters.ini"))
+    if len(inis) != 1:
+        raise SystemExit(f"{kernel}: expected one ClientParameters.ini in the build, found {len(inis)}")
+    return inis[0]
+
+
+def profile(cmd, env, run_dir, ini, stamp):
+    """Run one rocprofv3 command in run_dir unless it already exited 0 with the same stamp.
+    Returns True when it ran. Stops on any non-zero exit; nothing is retried or killed."""
+    done = (run_dir / "exit_code").is_file() and (run_dir / "exit_code").read_text().strip() == "0"
+    if done and (run_dir / "stamp.txt").is_file() and (run_dir / "stamp.txt").read_text() == stamp:
+        log(f"{run_dir}: done, skipped")
+        return False
+    if run_dir.exists():
+        raise SystemExit(f"{run_dir} holds an unfinished or different run: move it away first")
+    run_dir.mkdir(parents=True)
+    (run_dir / "ClientParameters.ini").write_text(ini)
+    (run_dir / "stamp.txt").write_text(stamp)
+    (run_dir / "command.txt").write_text(" ".join(cmd) + "\n")
+    with open(run_dir / "client.log", "w") as fh:
+        rc = subprocess.run(cmd, env=env, stdout=fh, stderr=subprocess.STDOUT).returncode
+    (run_dir / "exit_code").write_text(f"{rc}\n")
+    if rc != 0:
+        log(f"STOP: rocprofv3 exit {rc}, see {run_dir / 'client.log'}. Report; do not retry.")
+        sys.exit(1)
+    return True
+
+
+# Two GL2 counter passes: memory reads, their in-flight level (mean latency) and the GL2 hit rate;
+# then the GL2 request-side stalls. GRBM_GUI_ACTIVE in each pass for the GPU-busy cycles.
+PMC_GROUPS = ["GRBM_GUI_ACTIVE GL2C_EA_RDREQ GL2C_EA_RDREQ_LEVEL GL2C_HIT GL2C_MISS",
+              "GRBM_GUI_ACTIVE GL2C_REQ GL2C_TAG_STALL GL2C_LATENCY_FIFO_FULL GL2C_IB_STALL"]
+# The client settings of a profiled run: each kernel dispatches 25 times, the first 10 are dropped.
+PROFILE_INI = {"num-warmups": "20", "num-enqueues-per-sync": "5", "num-benchmarks": "1"}
+PMC_SKIP = 10
+
+
+def read_counters(run_dir):
+    """{(file, dispatch id): (kernel name, {counter: value summed over instances})}."""
+    files = sorted(run_dir.rglob("*counter_collection.csv"))
+    if not files:
+        raise SystemExit(f"{run_dir}: no *counter_collection.csv")
+    out = {}
+    for f in files:
+        with open(f, newline="") as fh:
+            rows = csv.reader(fh)
+            header = [h.lower() for h in next(rows)]
+            di, kn = header.index("dispatch_id"), header.index("kernel_name")
+            cn, cv = header.index("counter_name"), header.index("counter_value")
+            for r in rows:
+                # Dispatch ids restart in each pass's process: key them by file as well.
+                _, counters = out.setdefault((f, int(r[di])), (r[kn], {}))
+                counters[r[cn]] = counters.get(r[cn], 0.0) + float(r[cv])
+    return out
+
+
+def cmd_pmc(a):
+    results, out_root = pathlib.Path(a.results).resolve(), pathlib.Path(a.out).resolve()
+    client = pathlib.Path(a.client).resolve()
+    env, prof, groups = client_env(client), rocprofv3(), a.pmc or PMC_GROUPS
+    for kernel in names(a.names):
+        kernel_names(results, kernel)  # the build is there and every label has its kernel
+        run_dir = out_root / kernel
+        ini = patch_ini(build_ini(results, kernel), run_dir / "results.csv", PROFILE_INI)
+        cmd = [prof, "--kernel-include-regex", "^Cijk_", "-d", str(run_dir), "-f", "csv"]
+        for g in groups:
+            cmd += ["--pmc", g]
+        cmd += ["--", str(client), "--config-file", str(run_dir / "ClientParameters.ini")]
+        log(f"{kernel}: {len(groups)} counter pass(es)")
+        profile(cmd, env, run_dir, ini, ini + "groups: " + " | ".join(groups) + "\n")
+        per_label = {}
+        for (f, _), (name, counters) in sorted(read_counters(run_dir).items(),
+                                                key=lambda x: (str(x[0][0]), x[0][1])):
+            name = name.split("(")[0].strip().removesuffix(".kd")
+            if name.startswith("Cijk_"):
+                per_label.setdefault((label(name), f), []).append(counters)
+        merged = {}
+        for (lab, _), seq in per_label.items():
+            merged.setdefault(lab, []).extend(seq[PMC_SKIP:])
+        rows = []
+        for lab in LABELS:
+            seq = merged.get(lab, [])
+            med = {c: statistics.median([d[c] for d in seq if c in d])
+                   for c in sorted({c for d in seq for c in d})}
+            if med.get("GL2C_EA_RDREQ") and "GL2C_EA_RDREQ_LEVEL" in med:
+                med["EA_READ_LATENCY"] = med["GL2C_EA_RDREQ_LEVEL"] / med["GL2C_EA_RDREQ"]
+            if med.get("GL2C_HIT", 0) + med.get("GL2C_MISS", 0) > 0:
+                med["GL2_HIT_RATE"] = med["GL2C_HIT"] / (med["GL2C_HIT"] + med["GL2C_MISS"])
+            rows += [{"kernel": kernel, "label": lab, "counter": c, "median_per_dispatch": v,
+                      "dispatches": len(seq)} for c, v in med.items()]
+        if not rows:
+            raise SystemExit(f"{kernel}: no Cijk_ dispatch with counters")
+        with open(run_dir / "pmc.csv", "w", newline="") as fh:
+            w = csv.DictWriter(fh, list(rows[0]))
+            w.writeheader()
+            w.writerows(rows)
+        counters = sorted({r["counter"] for r in rows})
+        table = {(r["label"], r["counter"]): r["median_per_dispatch"] for r in rows}
+        print(f"{kernel} (median per dispatch, {PMC_SKIP} dispatches dropped)\n"
+              f"{'label':10}" + "".join(f"{c[:22]:>24}" for c in counters))
+        for lab in LABELS:
+            print(f"{lab:10}" + "".join(f"{table.get((lab, c), float('nan')):24.4g}" for c in counters))
+        log(f"-> {run_dir / 'pmc.csv'}")
+
+
+def find_decoder(given):
+    """The directory of librocprof-trace-decoder.so: --decoder, $PF_ATT_DECODER, or ~/trace-decoder."""
+    if given:
+        return pathlib.Path(given)
+    if os.environ.get("PF_ATT_DECODER"):
+        return pathlib.Path(os.environ["PF_ATT_DECODER"])
+    root = pathlib.Path.home() / "trace-decoder"
+    libs = sorted(root.glob("build/lib/librocprof-trace-decoder.so")) or \
+        sorted(root.rglob("librocprof-trace-decoder.so"))
+    return libs[0].parent if libs else None
+
+
+def traced(run_dir):
+    """[(ui_output dir, kernel name)] of the dispatches one ATT run traced."""
+    uis = sorted(run_dir.glob("ui_output_*"))
+    dbs = sorted(run_dir.glob("*/*_results.db"))
+    if not uis or len(dbs) != 1:
+        raise SystemExit(f"{run_dir}: {len(uis)} ui_output_* dirs, {len(dbs)} results.db (decoder loaded?)")
+    out = []
+    with sqlite3.connect(dbs[0]) as db:
+        for ui in uis:
+            if not list(ui.glob("se*_wv*.json")):
+                raise SystemExit(f"{ui}: no traced wave")
+            dispatch = int(ui.name.rsplit("_", 1)[1])
+            rows = [r[0] for r in db.execute("select name from kernels where dispatch_id = ?", (dispatch,))]
+            if len(rows) != 1:
+                raise SystemExit(f"{dbs[0]}: {len(rows)} kernel records for dispatch {dispatch}")
+            out.append((ui, rows[0].split("(")[0].strip().removesuffix(".kd")))
+    return out
+
+
+def cmd_att(a):
+    results, out_root = pathlib.Path(a.results).resolve(), pathlib.Path(a.out).resolve()
+    client = pathlib.Path(a.client).resolve()
+    if a.kernel not in KERNELS:
+        raise SystemExit(f"unknown kernel {a.kernel}: {KERNELS}")
+    want = kernel_names(results, a.kernel)
+    unknown = [lab for lab in a.labels if lab not in want]
+    if unknown:
+        raise SystemExit(f"unknown labels {unknown}: {LABELS}")
+    decoder = find_decoder(a.decoder)
+    if not decoder or not list(decoder.glob("librocprof-trace-decoder.so*")):
+        raise SystemExit("no rocprof-trace-decoder (rocm-systems develop, which has the gfx1250 "
+                         "prefetch fix of PR 11773): give --decoder DIR or set PF_ATT_DECODER")
+    env, prof = client_env(client), rocprofv3()
+    settings = dict(PROFILE_INI, **{"num-warmups": str(max(20, a.iteration + 5))})
+    kdir = out_root / a.kernel
+    # One client process per label: --kernel-iteration-range counts the dispatches of every
+    # matched kernel together, so one run cannot trace the same dispatch of several kernels.
+    for lab in a.labels:
+        run_dir = kdir / lab
+        ini = patch_ini(build_ini(results, a.kernel), run_dir / "results.csv", settings)
+        cmd = [prof, "--att", "--kernel-trace", "--kernel-include-regex", f"^{want[lab]}(\\.kd)?$",
+               "--kernel-iteration-range", f"[{a.iteration}]", "--att-library-path", str(decoder),
+               "-d", str(run_dir)]
+        for flag, val in (("--att-target-cu", a.target_cu), ("--att-simd-select", a.simd_select),
+                          ("--att-shader-engine-mask", a.se_mask)):
+            if val is not None:
+                cmd += [flag, str(val)]
+        cmd += ["--", str(client), "--config-file", str(run_dir / "ClientParameters.ini")]
+        log(f"{a.kernel}/{lab}: tracing dispatch {a.iteration}")
+        if profile(cmd, env, run_dir, ini, ini + " ".join(cmd[1:-3]) + "\n"):
+            got = traced(run_dir)
+            if [name for _, name in got] != [want[lab]]:
+                (run_dir / "exit_code").write_text("check\n")
+                raise SystemExit(f"STOP: {run_dir}: traced {[n[-40:] for _, n in got]}, expected one "
+                                 f"dispatch of {lab}")
+            log(f"{a.kernel}/{lab}: {got[0][0].name}, {len(list(got[0][0].glob('se*_wv*.json')))} wave(s)")
+    done = []
+    for run_dir in sorted(p for p in kdir.iterdir() if (p / "exit_code").is_file()):
+        if run_dir.name in LABELS and (run_dir / "exit_code").read_text().strip() == "0":
+            done.append(f"{run_dir.name}={traced(run_dir)[0][0]}")
+    done.sort(key=lambda s: LABELS.index(s.split("=")[0]))
+    res = subprocess.run([sys.executable, str(HERE / "att_loop.py"), *done, "--csv-dir", str(kdir)],
+                         capture_output=True, text=True)
+    (kdir / "att_loop.txt").write_text(res.stdout + res.stderr)
+    print(res.stdout + res.stderr, end="")
+    if res.returncode:
+        sys.exit(res.returncode)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -507,9 +728,26 @@ def main():
     p = sub.add_parser("collect")
     p.add_argument("names", nargs="*")
     p.add_argument("--out", default="results")
+    p = sub.add_parser("pmc")
+    p.add_argument("names", nargs="+", help="kernels")
+    p.add_argument("--results", default="results", help="where build put the configs")
+    p.add_argument("--out", default="pmc")
+    p.add_argument("--client", default=str(CLIENT))
+    p.add_argument("--pmc", action="append", help="one counter pass (space-separated); repeatable")
+    p = sub.add_parser("att")
+    p.add_argument("kernel")
+    p.add_argument("labels", nargs="+")
+    p.add_argument("--results", default="results", help="where build put the configs")
+    p.add_argument("--out", default="att")
+    p.add_argument("--client", default=str(CLIENT))
+    p.add_argument("--decoder", help="directory of librocprof-trace-decoder.so")
+    p.add_argument("--iteration", type=int, default=15, help="traced dispatch, 0-based")
+    p.add_argument("--target-cu", type=int)
+    p.add_argument("--simd-select")
+    p.add_argument("--se-mask")
     a = ap.parse_args()
     {"make": cmd_make, "check": cmd_check, "build": cmd_build, "status": cmd_status, "run": cmd_run,
-     "collect": cmd_collect}[a.cmd](a)
+     "collect": cmd_collect, "pmc": cmd_pmc, "att": cmd_att}[a.cmd](a)
 
 
 if __name__ == "__main__":

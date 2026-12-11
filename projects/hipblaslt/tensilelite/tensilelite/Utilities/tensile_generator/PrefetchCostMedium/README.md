@@ -134,3 +134,56 @@ all six rounds have the same sign; otherwise "within noise".
 The probe prefetches hit the same lines (tile 0) in every iteration, where the default prefetches
 move along K. If the probe looks odd, check GL2 stalls before reading its cost. prefetch_pct has
 the same caveat: it is the cost of GL2 hits on one tile, not of the default prefetches' misses.
+
+## GL2 counters (`pmc`)
+
+```bash
+python3 prefetch_cost_medium.py pmc f8_tn_medium bbs_tn_medium --results results-place --out pmc
+```
+
+One `rocprofv3 --pmc` run per kernel over its built fwd config (all ten kernels), with each kernel
+dispatched 25 times (20 warm-ups, 5 enqueues, 1 round); the first 10 dispatches of each are
+dropped and the median per dispatch is kept. Two counter passes by default, so the client runs
+twice per kernel (rocprofv3 replays the application per pass):
+
+1. `GRBM_GUI_ACTIVE GL2C_EA_RDREQ GL2C_EA_RDREQ_LEVEL GL2C_HIT GL2C_MISS`: memory reads, their
+   in-flight level (`EA_READ_LATENCY` = level / requests, the mean GL2-to-memory read latency) and
+   the GL2 hit rate (`GL2_HIT_RATE`);
+2. `GRBM_GUI_ACTIVE GL2C_REQ GL2C_TAG_STALL GL2C_LATENCY_FIFO_FULL GL2C_IB_STALL`: GL2 requests and
+   the GL2 request-side stalls.
+
+`--pmc "C1 C2 ..."` (repeatable) replaces the passes. Output: `pmc/<kernel>/pmc.csv` and a table
+per kernel. GL2C and GRBM counters are the ones that read non-zero on ROCm 10.2.0; SE/WGP
+counters (TCP, TA, GL1, SQ) read 0 there. Compare GRBM_GUI_ACTIVE only within one pass.
+
+## Thread trace (`att`)
+
+```bash
+export PF_ATT_DECODER=<dir of librocprof-trace-decoder.so>
+python3 prefetch_cost_medium.py att f8_tn_medium probe probe_p1 probe_p2 nopf --results results-place --out att
+```
+
+- Decoder: `rocprof-trace-decoder` from rocm-systems `develop` (`projects/rocprof-trace-decoder`),
+  which has the gfx1250 prefetch fix (PR 11773); the decoder installed with ROCm may not. Given by
+  `--decoder DIR`, `$PF_ATT_DECODER`, or found under `~/trace-decoder`.
+- One `rocprofv3 --att --kernel-trace` run per label, `att/<kernel>/<label>/`: the label's exact
+  kernel name as the kernel filter, `--kernel-iteration-range [15]` (`--iteration`), 20 warm-ups, 5
+  enqueues, 1 round. `--kernel-iteration-range` counts the dispatches of all matched kernels
+  together, so several labels cannot share one run. The run stops unless exactly one dispatch of
+  the label was traced.
+- rocprofv3's default target: SE 0, CU 1, one SIMD, so one wave in detail (`--target-cu`,
+  `--simd-select`, `--se-mask` change it).
+- After the runs, `att_loop.py` reads every traced label of the kernel (`att/<kernel>/att_loop.txt`,
+  `att_loop.csv`, `att_lines.csv`): loop iteration ticks, prefetch-to-`tensor_load` ticks, and the
+  stall per iteration by kind: `s_wait_tensorcnt`, `s_wait_dscnt`, `s_barrier_wait`, and the issue
+  stall of the prefetches, the `tensor_load`s, the ds_loads and the WMMAs, then every line with a
+  mean stall of 5 ticks or more.
+
+Reading it:
+- A prefetch or `tensor_load` that waits for its request path to take it shows as `pf` / `tdm`
+  issue stall; a `tensor_load` whose data comes late shows as `wait_tensor` stall.
+- Use ticks (gfx clock), not dispatch times: a traced dispatch is not a speed measurement, and one
+  wave can show no difference where the whole GPU is 1-4 % apart.
+- ATT adds about 500 ticks to the `s_wait_tensorcnt` of a `tensor_load` that directly follows
+  `s_barrier_wait`. The medium kernels have that pattern in every placement (`att_loop.py` notes
+  it), so compare `wait_tensor` between variants, not as an absolute.
