@@ -6,11 +6,14 @@ PrefetchGL2 0 against the default only shows the net of the two. This set separa
 medium perf kernels (`perf_yamls/gfx1250/medium`: bbs, f8, mxf4; single-stage loop body, HalfPLR
 0, PrefetchGL2 2, 2048 x 2048 x 65536) with a third kernel that keeps the cost and drops the
 benefit, and a fourth that also drops the prefetch instructions, which splits the cost into the
-address code and the prefetches themselves.
+address code and the prefetches themselves. ref, probe and nopf are built for three placements of
+the prefetches, to see whether the prefetch part depends on where they sit against the
+`tensor_load`.
 
 ## Kernels per config
 
-One ForkParameters group builds each perf kernel four ways, measured in one Tensile client run:
+One ForkParameters group builds each perf kernel ten ways, measured in one Tensile client run:
+ref, probe and nopf for each placement below, and pgl0.
 
 | label | fork | time |
 |---|---|---|
@@ -21,6 +24,17 @@ One ForkParameters group builds each perf kernel four ways, measured in one Tens
 
 code is the prefetch address and guard code and the schedule changes it brings; prefetch is the
 `global_prefetch_b8` instructions themselves and their GL2 requests.
+
+| placement | `StinkyTofuParameters` | labels | prefetches |
+|---|---|---|---|
+| 0 | (none) | `ref`, `probe`, `nopf` | develop: pinned to the stage barrier as first planned |
+| 1 | `SingleStagePrefetchPlace: 1` | `ref_p1`, `probe_p1`, `nopf_p1` | pinned to the barrier the stage's ds_loads end at, right in front of the `tensor_load` |
+| 2 | `SingleStagePrefetchPlace: 2` | `ref_p2`, `probe_p2`, `nopf_p2` | as 1, each prefetch after its `tensor_load` |
+
+`SingleStagePrefetchPlace` is a StinkyTofu experiment option (single-stage loop bodies only). If
+the prefetch requests delay the `tensor_load`'s, prefetch_pct falls from placement 1 to 0 to 2
+(prefetch to load: short, longer, after it); if it does not move, the cost is elsewhere (the
+prefetch issue itself or GL2).
 
 `Gl2PrefetchProbe 1` (experiment only, `Components/GL2Prefetch.py` `costProbe`) sets the prefetch
 address increment to 0. Every prefetch then fetches the lines of the first one again (tile 0 of
@@ -39,8 +53,9 @@ prologue's `global_prefetch_b8` (every gfx1250 kernel has one, pgl0 too) is adde
 
 ## Configs (`configs/`)
 
-`configs/<kernel>.yaml` (fwd: ref, probe, nopf, pgl0) and `configs/<kernel>_rev.yaml` (rev: pgl0,
-nopf, probe, ref), written by `prefetch_cost_medium.py make` from the perf YAML:
+`configs/<kernel>.yaml` (fwd: ref, probe, nopf, ref_p1, ..., nopf_p2, pgl0) and
+`configs/<kernel>_rev.yaml` (the reverse), written by `prefetch_cost_medium.py make` from the perf
+YAML:
 
 - the perf YAML's kernel, problem size and `GlobalParameters` (warm-ups, enqueues per sync, data
   init, host timer, default sleep);
@@ -50,13 +65,16 @@ nopf, probe, ref), written by `prefetch_cost_medium.py make` from the perf YAML:
 - `PrefetchGL2` leaves the fork list for the group above.
 
 `prefetch_cost_medium.py check` (CPU only) builds each fwd config with `Tensile --cpu-only` and
-checks: four kernels (ref, probe, nopf, pgl0); the probe's main loop is the same as ref's and its
-address increment differs; ref has prefetches in the main loop and pgl0 has none; nopf has only
-the entry prologue's prefetch, and its main loop is the probe's without the prefetches (the
+checks: ten kernels; for each placement, the probe's main loop is the same as ref's and its
+address increment differs, ref has prefetches in the main loop, nopf has only the entry
+prologue's prefetch and its main loop is the probe's without the prefetches (the
 `s_set_vgpr_msb`, `s_wait_alu`, `s_delay_alu`, `s_wait_xcnt` and `s_nop` lines, which the passes
 after the scheduler rewrite, are set aside). It lists every other probe line that differs from
 ref (for mxf4: two `s_prefetch_inst_pc_rel` in the epilogue, placed by StinkyTofu's code size
-estimate) and the MSB / `s_wait_alu` / `s_delay_alu` counts of the probe and nopf main loops.
+estimate), the MSB / `s_wait_alu` counts of the probe and nopf main loops, whether the main loop
+differs from placement 0, and where each prefetch sits against the first `tensor_load` of the main
+loop: `<WMMAs>w/<cycles>c`, the cycles from StinkyTofu's `<N-cycle>` notes, negative after the
+load. pgl0 has no prefetch in the main loop.
 
 ## Running (GPU host)
 
@@ -103,6 +121,10 @@ metric is a time ratio - 1 in %, from the same round:
 | `cost_pct` | probe / pgl0 - 1 | time the prefetches add; the most a better placement can win back |
 | `code_pct` | nopf / pgl0 - 1 | time their address and guard code and its schedule add |
 | `prefetch_pct` | probe / nopf - 1 | time the prefetch instructions and their GL2 requests add |
+| `gain_pN_pct` | ref / ref_pN - 1 | time placement N saves against develop |
+
+Each metric except gain is given per placement: `cost_pct` (placement 0), `cost_p1_pct`,
+`cost_p2_pct`, and so on.
 | `benefit_pct` | probe / ref - 1 | time their distance saves |
 | `net_pct` | pgl0 / ref - 1 | what PrefetchGL2 2 wins over PrefetchGL2 0 |
 

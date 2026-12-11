@@ -1,6 +1,6 @@
-# GL2 prefetch cost/benefit: perf_yamls/gfx1250/medium/mxf4_tn_medium.yaml with ref, probe, nopf, pgl0
+# GL2 prefetch cost/benefit: perf_yamls/gfx1250/medium/mxf4_tn_medium.yaml, 10 kernels
 # (see README.md); settings: the perf YAML's, with ['CSVMergeSameProblemID', 'KeepBuildTmp', 'NumBenchmarks', 'NumElementsToValidate', 'NumElementsToValidateWinner', 'PrintWinnersOnly', 'RotatingBufferSize', 'SkipSlowSolutionRatio'] overridden.
-# Order fwd: ref, probe, nopf, pgl0.
+# Order fwd: ref, probe, nopf, ref_p1, probe_p1, nopf_p1, ref_p2, probe_p2, nopf_p2, pgl0.
 GlobalParameters:
   SyncsPerBenchmark: 1
   NumElementsToValidate: 0
@@ -143,6 +143,30 @@ BenchmarkProblems:
           StinkyTofuParameters:
             Gl2PrefetchProbe: 1
             RemoveScheduledInstructions: global_prefetch_b8
+        - PrefetchGL2: 2
+          StinkyTofuParameters:
+            SingleStagePrefetchPlace: 1
+        - PrefetchGL2: 2
+          StinkyTofuParameters:
+            Gl2PrefetchProbe: 1
+            SingleStagePrefetchPlace: 1
+        - PrefetchGL2: 2
+          StinkyTofuParameters:
+            Gl2PrefetchProbe: 1
+            RemoveScheduledInstructions: global_prefetch_b8
+            SingleStagePrefetchPlace: 1
+        - PrefetchGL2: 2
+          StinkyTofuParameters:
+            SingleStagePrefetchPlace: 2
+        - PrefetchGL2: 2
+          StinkyTofuParameters:
+            Gl2PrefetchProbe: 1
+            SingleStagePrefetchPlace: 2
+        - PrefetchGL2: 2
+          StinkyTofuParameters:
+            Gl2PrefetchProbe: 1
+            RemoveScheduledInstructions: global_prefetch_b8
+            SingleStagePrefetchPlace: 2
         - PrefetchGL2: 0
           StinkyTofuParameters:
             Gl2PrefetchProbe: 0

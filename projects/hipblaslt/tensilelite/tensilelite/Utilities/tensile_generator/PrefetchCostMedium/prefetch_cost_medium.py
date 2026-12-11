@@ -17,16 +17,22 @@ RemoveScheduledInstructions): the same schedule with the address and guard code 
 instruction and no GL2 request. code = the address/guard code and the schedule it changes;
 prefetch = the prefetch instructions themselves and their GL2 requests.
 Gl2PrefetchProbe 0 changes nothing; it only tags the pgl0 kernel name (_STP_Gl2PrefetchProbe0).
+ref, probe and nopf are built for each prefetch placement (StinkyTofu SingleStagePrefetchPlace,
+experiment): 0 = develop (labels ref, probe, nopf); 1 = the prefetch group pinned to the stage
+barrier the ds_loads end at, right in front of its tensor_load (ref_p1, probe_p1, nopf_p1); 2 = as
+1, and each prefetch after its tensor_load (ref_p2, probe_p2, nopf_p2). If the prefetches delay the
+tensor_load's requests, prefetch_pct changes with the placement; gain_pN = ref / ref_pN - 1.
 Measurement: the perf YAML's settings, RotatingBufferSize 1024 for every kernel, forward and
 reverse order, rounds 1+ (round 0 dropped).
 
   make                   write configs/<kernel>.yaml and configs/<kernel>_rev.yaml (CPU)
-  check   [NAME ...]     Tensile --cpu-only per fwd config: four kernels, probe == ref in the main
-                         loop, nopf == probe without its prefetches, pgl0 without prefetches (CPU)
+  check   [NAME ...]     Tensile --cpu-only per fwd config: every kernel; per placement probe == ref
+                         in the main loop, nopf == probe without its prefetches; pgl0 without
+                         prefetches; where the prefetches sit against the tensor_load (CPU)
   build   [NAME ...]     Tensile --build-only for every config not built yet (no GPU run)
   status                 state of every config: pending, built, done, failed
   run     [NAME ...]     one client launch per named config; no name = the next pending one
-  collect                per kernel: cost (code + prefetch), benefit and net of the prefetches
+  collect                per kernel and placement: cost (code + prefetch), benefit, net, gain
 
 A NAME is a kernel (both its configs) or one config (<kernel> or <kernel>_rev).
 The client always uses device 0 of what it sees: choose the GPU with ROCR_VISIBLE_DEVICES (or
@@ -57,16 +63,24 @@ CONFIGS = HERE / "configs"
 PERF = HERE.parent / "perf_yamls" / "gfx1250" / "medium"
 
 KERNELS = ["bbs_tn_medium", "f8_tn_medium", "mxf4_tn_medium"]
-VARIANTS = [{"PrefetchGL2": 2},
-            {"PrefetchGL2": 2, "StinkyTofuParameters": {"Gl2PrefetchProbe": 1}},
-            {"PrefetchGL2": 2, "StinkyTofuParameters": {"Gl2PrefetchProbe": 1,
-                                                        "RemoveScheduledInstructions": "global_prefetch_b8"}},
-            {"PrefetchGL2": 0, "StinkyTofuParameters": {"Gl2PrefetchProbe": 0}}]
-LABELS = ["ref", "probe", "nopf", "pgl0"]
-# Kernel name ends (Naming: _STP_ then the StinkyTofuParameters sorted, symbols dropped).
-TAGS = {"_STP_Gl2PrefetchProbe1": "probe",
-        "_STP_Gl2PrefetchProbe1_RemoveScheduledInstructionsglobalprefetchb8": "nopf",
-        "_STP_Gl2PrefetchProbe0": "pgl0"}
+# SingleStagePrefetchPlace values. 0 adds no parameter, so those kernels are the earlier sets'.
+PLACES = [0, 1, 2]
+KINDS = {"ref": {}, "probe": {"Gl2PrefetchProbe": 1},
+         "nopf": {"Gl2PrefetchProbe": 1, "RemoveScheduledInstructions": "global_prefetch_b8"}}
+
+
+def suffix(place):
+    return f"_p{place}" if place else ""
+
+
+VARIANTS, LABELS = [], []
+for _place in PLACES:
+    for _kind, _stp in KINDS.items():
+        _stp = dict(_stp, **({"SingleStagePrefetchPlace": _place} if _place else {}))
+        VARIANTS.append(dict({"PrefetchGL2": 2}, **({"StinkyTofuParameters": _stp} if _stp else {})))
+        LABELS.append(_kind + suffix(_place))
+VARIANTS.append({"PrefetchGL2": 0, "StinkyTofuParameters": {"Gl2PrefetchProbe": 0}})
+LABELS.append("pgl0")
 # Settings that differ from the perf YAMLs: rounds 1..3 are used (round 0 is dropped), one result
 # row per round, every solution printed, no validation, and the same rotating buffer for every
 # kernel (the bbs and mxf4 perf YAMLs use 1024 MB; f8 has none).
@@ -91,7 +105,7 @@ def cmd_make(a):
         if any("Groups" in f or "StinkyTofuParameters" in f for f in group["ForkParameters"]):
             raise SystemExit(f"{name}: the perf YAML already has Groups or StinkyTofuParameters")
         forks = [f for f in group["ForkParameters"] if "PrefetchGL2" not in f]
-        head = (f"# GL2 prefetch cost/benefit: perf_yamls/gfx1250/medium/{name}.yaml with ref, probe, nopf, pgl0\n"
+        head = (f"# GL2 prefetch cost/benefit: perf_yamls/gfx1250/medium/{name}.yaml, {len(LABELS)} kernels\n"
                 f"# (see README.md); settings: the perf YAML's, with {sorted(OVERRIDES)} overridden.\n")
         for suffix, variants in (("", VARIANTS), ("_rev", VARIANTS[::-1])):
             group["ForkParameters"] = forks + [{"Groups": [variants]}]
@@ -126,7 +140,16 @@ def names(selected):
 
 
 def label(solution):
-    return next((lab for tag, lab in TAGS.items() if solution.endswith(tag)), "ref")
+    """The variant of a kernel name. Naming appends _STP_ and the StinkyTofuParameters, sorted, each
+    key followed by its value with the symbols dropped."""
+    items = set(solution.rpartition("_STP_")[2].split("_")) if "_STP_" in solution else set()
+    if "Gl2PrefetchProbe0" in items:
+        return "pgl0"
+    kind = ("nopf" if "RemoveScheduledInstructionsglobalprefetchb8" in items
+            else "probe" if "Gl2PrefetchProbe1" in items else "ref")
+    key = "SingleStagePrefetchPlace"
+    place = next((int(i[len(key):]) for i in items if i.startswith(key)), 0)
+    return kind + suffix(place)
 
 
 def asm_of(out):
@@ -162,6 +185,27 @@ def main_loop(lines):
     return lines[begin:end]
 
 
+CYCLE = re.compile(r"<This is (\d+)-cycle>")
+
+
+def placement(loop):
+    """Where the main loop's prefetches sit against its first tensor_load: WMMAs and cycles (the
+    <N-cycle> notes of StinkyTofu's EstimateAsmCycles) from each prefetch to the load, negative
+    when the prefetch follows it."""
+    load = next(i for i, l in enumerate(loop) if re.match(r"\s*tensor_load_to_lds\b", l))
+    load_cycle = CYCLE.search(loop[load])
+    out = []
+    for i, l in enumerate(loop):
+        if not PREFETCH.match(l):
+            continue
+        lo, hi = sorted((i, load))
+        wmmas = sum(bool(re.match(r"\s*v_wmma", x)) for x in loop[lo:hi])
+        cyc = CYCLE.search(l)
+        cycles = int(load_cycle.group(1)) - int(cyc.group(1)) if cyc and load_cycle else "?"
+        out.append(f"{wmmas if i < load else -wmmas}w/{cycles}c")
+    return " ".join(out)
+
+
 def cmd_check(a):
     out_root = pathlib.Path(a.out).resolve()
     bad = 0
@@ -186,46 +230,51 @@ def cmd_check(a):
                   f"({sorted(texts)})")
             bad += 1
             continue
-        ref, probe, nopf, pgl0 = texts["ref"], texts["probe"], texts["nopf"], texts["pgl0"]
-        changed = [l for l in difflib.unified_diff(ref, probe, n=0, lineterm="")
-                   if l[:1] in "+-" and not l.startswith(("+++", "---"))]
-        increments = [l for l in changed if "GL2PrefetchInc" in l]
-        others = [l for l in changed if "GL2PrefetchInc" not in l]
-        problems = []
-        if main_loop(ref) != main_loop(probe):
-            problems.append("probe main loop differs from ref")
-        if not increments:
-            problems.append("probe has the same address increment as ref")
+        pgl0 = texts["pgl0"]
+        problems, lines = [], []
         # Every kernel starts with one global_prefetch_b8 of address 0 (label_ASM_Start), PrefetchGL2
         # or not: look for the GL2 prefetches in the main loop.
-        if not PREFETCH.search("\n".join(main_loop(ref))):
-            problems.append("ref has no prefetch in the main loop")
         if PREFETCH.search("\n".join(main_loop(pgl0))):
             problems.append("pgl0 has prefetches in the main loop")
-        # nopf: the probe's schedule without its prefetches. Only the kernel entry prologue's
-        # prefetch is left (every kernel has it, pgl0 too), and once the prefetches and the lines
-        # the post-scheduler passes rewrite are set aside the main loop is the probe's.
         entry = len(PREFETCH.findall("\n".join(pgl0)))
-        if len(PREFETCH.findall("\n".join(nopf))) != entry:
-            problems.append(f"nopf has {len(PREFETCH.findall(chr(10).join(nopf)))} prefetches, "
-                            f"pgl0 {entry}")
-        loop_probe, loop_nopf = main_loop(probe), main_loop(nopf)
-        kept, nopf_code = [l for l in code_lines(loop_probe) if not PREFETCH.match(l)], code_lines(loop_nopf)
-        signal_moved = kept != nopf_code
-        if [l for l in kept if l not in CLUSTER_SIGNAL] != [l for l in nopf_code if l not in CLUSTER_SIGNAL]:
-            problems.append("nopf main loop is not the probe's without its prefetches")
-        post = {k: (sum(bool(re.match(rf"\s*s_{k}\b", l)) for l in loop_probe),
-                    sum(bool(re.match(rf"\s*s_{k}\b", l)) for l in loop_nopf))
-                for k in ("set_vgpr_msb", "wait_alu", "delay_alu")}
-        removed = sum(bool(PREFETCH.match(l)) for l in loop_probe)
+        for place in PLACES:
+            sfx = suffix(place)
+            ref, probe, nopf = texts["ref" + sfx], texts["probe" + sfx], texts["nopf" + sfx]
+            tag = f"p{place}: "
+            changed = [l for l in difflib.unified_diff(ref, probe, n=0, lineterm="")
+                       if l[:1] in "+-" and not l.startswith(("+++", "---"))]
+            increments = [l for l in changed if "GL2PrefetchInc" in l]
+            others = [l for l in changed if "GL2PrefetchInc" not in l]
+            if main_loop(ref) != main_loop(probe):
+                problems.append(tag + "probe main loop differs from ref")
+            if not increments:
+                problems.append(tag + "probe has the same address increment as ref")
+            if not PREFETCH.search("\n".join(main_loop(ref))):
+                problems.append(tag + "ref has no prefetch in the main loop")
+            # nopf: the probe's schedule without its prefetches. Only the kernel entry prologue's
+            # prefetch is left (every kernel has it, pgl0 too), and once the prefetches and the lines
+            # the post-scheduler passes rewrite are set aside the main loop is the probe's.
+            if len(PREFETCH.findall("\n".join(nopf))) != entry:
+                problems.append(tag + f"nopf has {len(PREFETCH.findall(chr(10).join(nopf)))} "
+                                f"prefetches, pgl0 {entry}")
+            loop_probe, loop_nopf = main_loop(probe), main_loop(nopf)
+            kept = [l for l in code_lines(loop_probe) if not PREFETCH.match(l)]
+            nopf_code = code_lines(loop_nopf)
+            if [l for l in kept if l not in CLUSTER_SIGNAL] != [l for l in nopf_code if l not in CLUSTER_SIGNAL]:
+                problems.append(tag + "nopf main loop is not the probe's without its prefetches")
+            post = {k: (sum(bool(re.match(rf"\s*s_{k}\b", l)) for l in loop_probe),
+                        sum(bool(re.match(rf"\s*s_{k}\b", l)) for l in loop_nopf))
+                    for k in ("set_vgpr_msb", "wait_alu")}
+            same = "" if not place else (", main loop = p0's" if main_loop(ref) == main_loop(texts["ref"])
+                                         else ", main loop differs from p0")
+            lines.append(f"{tag}{len(increments)} increment lines, {len(others)} other lines off the "
+                         f"main loop; prefetch -> tensor_load {placement(main_loop(ref))}{same}; nopf: "
+                         + ", ".join(f"{k} {a} -> {b}" for k, (a, b) in post.items())
+                         + (", cluster signal moved" if kept != nopf_code else "")
+                         + "".join(f"\n        {l}" for l in others))
         bad += bool(problems)
-        print(f"{'BAD' if problems else 'OK '} {name}: probe vs ref outside the main loop: "
-              f"{len(increments)} increment lines, {len(others)} other lines"
-              + "".join(f"\n      {l}" for l in others)
-              + f"\n    nopf main loop: {removed} prefetches out; probe -> nopf "
-              + ", ".join(f"{k} {a} -> {b}" for k, (a, b) in post.items())
-              + (", cluster signal moved" if signal_moved else "")
-              + "".join(f"\n    {p}" for p in problems))
+        print(f"{'BAD' if problems else 'OK '} {name}" + "".join(f"\n    {l}" for l in lines)
+              + "".join(f"\n    PROBLEM {p}" for p in problems))
     sys.exit(1 if bad else 0)
 
 
@@ -366,11 +415,17 @@ def cmd_run(a):
 
 HEADER = "run,problem-progress,solution-progress,"
 # Each metric is a time ratio - 1 in %, + = the prefetches cost / bring / win that much.
-METRICS = {"cost_pct": ("probe", "pgl0"),     # probe / pgl0 - 1: time the prefetches add
-           "code_pct": ("nopf", "pgl0"),      # nopf / pgl0 - 1: their address/guard code and schedule
-           "prefetch_pct": ("probe", "nopf"), # probe / nopf - 1: the instructions and GL2 requests
-           "benefit_pct": ("probe", "ref"),   # probe / ref - 1: time their distance saves
-           "net_pct": ("pgl0", "ref")}        # pgl0 / ref - 1: what PrefetchGL2 2 wins over 0
+METRICS = {}
+for _place in PLACES:
+    _s = suffix(_place)
+    METRICS.update({
+        f"cost{_s}_pct": ("probe" + _s, "pgl0"),          # time the prefetches add
+        f"code{_s}_pct": ("nopf" + _s, "pgl0"),           # their address/guard code and schedule
+        f"prefetch{_s}_pct": ("probe" + _s, "nopf" + _s), # the instructions and their GL2 requests
+        f"benefit{_s}_pct": ("probe" + _s, "ref" + _s),   # time their distance saves
+        f"net{_s}_pct": ("pgl0", "ref" + _s)})            # what PrefetchGL2 2 wins over 0
+    if _place:
+        METRICS[f"gain{_s}_pct"] = ("ref", "ref" + _s)    # + = this placement beats develop
 
 
 def client_rows(path):
@@ -428,7 +483,7 @@ def cmd_collect(a):
             w.writerows(data)
     w = max(len(s["kernel"]) for s in summary)
     for s in summary:
-        print(f"{s['kernel']:{w}}  {s['metric']:13}  fwd {s['fwd_median_pct']:>7}  rev {s['rev_median_pct']:>7}  "
+        print(f"{s['kernel']:{w}}  {s['metric']:16}  fwd {s['fwd_median_pct']:>7}  rev {s['rev_median_pct']:>7}  "
               f"median {s['median_pct']:>7}  [{s['min_pct']}, {s['max_pct']}]  {s['verdict']}")
     print(f"-> {out_root / 'summary.csv'}, {out_root / 'rounds.csv'}")
 
