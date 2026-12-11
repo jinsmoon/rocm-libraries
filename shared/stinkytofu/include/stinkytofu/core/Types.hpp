@@ -202,6 +202,11 @@ struct PassFeatureConfig {
         /// (WMMAs / tensor_load groups) are shorter than this runs with no prefetch lead,
         /// except in a single-stage loop body.
         int prefetchLeadMinStageWmmas = 64;
+        /// Mirrors ModuleOptions::SingleStagePrefetchPlace (experiment, single-stage loop body).
+        /// 0: the prefetch group is pinned to its stage barrier's window as first planned.
+        /// 1: pinned to that barrier's window once the stage anchors have raised it.
+        /// 2: as 1, and each prefetch goes after the tensor_load of its group.
+        int singleStagePrefetchPlace = 0;
         /// Mirrors ModuleOptions::WarGateWmmas. WMMAs a ds_load waits before
         /// overwriting a vgpr a WMMA read (WmmaVgprSrcToDsWrite); <= 0 = derived.
         int warGateWmmas = 0;

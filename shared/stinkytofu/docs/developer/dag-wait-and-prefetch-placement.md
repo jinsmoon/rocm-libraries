@@ -69,6 +69,7 @@ is in [Scheduler tuning parameters](../user/scheduler-tuning-parameters.md). `st
 | ModuleOption | default | stinkytofu-opt flag | meaning |
 |---|---|---|---|
 | `LoopBody` | 2 (KernelWriter: 2 with HalfPLR, else 1) | `--loop-body=N` | 1 = single-stage grouping; 2 = multi-stage `vm_vsrc` rule; 0 = neither |
+| `SingleStagePrefetchPlace` | 0 | `--single-stage-prefetch-place=N` | experiment: 1 = pin to the raised barrier window, 2 = also after the tensor_load |
 | `PrefetchLeadWmmas` | 25 (KernelWriter: no HalfPLR 4; else 25 sub-byte A, 30 otherwise; dropped where a stage has < 64 WMMAs, except in a single-stage loop body) | `--prefetch-lead-wmmas=N` | prefetch lead; 0 = off |
 | `PrefetchLeadCycles` | 0 (KernelWriter: the prefetch group's drain time with HalfPLR) | `--prefetch-lead-cycles=N` | > 0: the lead in cycles, replaces `PrefetchLeadWmmas` in blocks with WMMAs |
 | `WaitAluHoldStrictCount` | 2 | `--wait-alu-hold-strict-count=N` | strict-wait threshold; < 0 = no hold |

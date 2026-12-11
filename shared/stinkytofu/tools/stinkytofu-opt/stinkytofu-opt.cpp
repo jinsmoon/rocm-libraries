@@ -220,6 +220,7 @@ std::vector<RequestedPass> parsePassNames(int argc, char** argv, int startIdx) {
                 arg.starts_with("--prefetch-lead-wmmas=") ||
                 arg.starts_with("--prefetch-lead-cycles=") ||
                 arg.starts_with("--prefetch-lead-min-stage-wmmas=") ||
+                arg.starts_with("--single-stage-prefetch-place=") ||
                 arg.starts_with("--war-gate-wmmas=") || arg == "--ds-slot-first" ||
                 arg.starts_with("--vgpr-msb-mode=") || arg == "--vgpr-msb-unused-slots-dont-care" ||
                 arg == "--no-vgpr-msb-unused-slots-dont-care" || arg == "--from-label" ||
@@ -706,6 +707,8 @@ int main(int argc, char** argv) {
             passFeatureConfig.dagFeatures.prefetchLeadCycles = std::stoi(a.substr(23));
         } else if (a.starts_with("--prefetch-lead-min-stage-wmmas=")) {
             passFeatureConfig.dagFeatures.prefetchLeadMinStageWmmas = std::stoi(a.substr(32));
+        } else if (a.starts_with("--single-stage-prefetch-place=")) {
+            passFeatureConfig.dagFeatures.singleStagePrefetchPlace = std::stoi(a.substr(30));
         } else if (a.starts_with("--war-gate-wmmas=")) {
             passFeatureConfig.dagFeatures.warGateWmmas = std::stoi(a.substr(17));
         } else if (a.starts_with("--merge-barrier-threshold=")) {
