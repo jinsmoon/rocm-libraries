@@ -1,6 +1,6 @@
-# GL2 prefetch cost/benefit: perf_yamls/gfx1250/medium/bbs_tn_medium.yaml with ref, probe, pgl0
+# GL2 prefetch cost/benefit: perf_yamls/gfx1250/medium/bbs_tn_medium.yaml with ref, probe, nopf, pgl0
 # (see README.md); settings: the perf YAML's, with ['CSVMergeSameProblemID', 'KeepBuildTmp', 'NumBenchmarks', 'NumElementsToValidate', 'NumElementsToValidateWinner', 'PrintWinnersOnly', 'RotatingBufferSize', 'SkipSlowSolutionRatio'] overridden.
-# Order rev: pgl0, probe, ref.
+# Order rev: pgl0, nopf, probe, ref.
 GlobalParameters:
   SyncsPerBenchmark: 1
   NumElementsToValidate: 0
@@ -143,6 +143,10 @@ BenchmarkProblems:
       - - PrefetchGL2: 0
           StinkyTofuParameters:
             Gl2PrefetchProbe: 0
+        - PrefetchGL2: 2
+          StinkyTofuParameters:
+            Gl2PrefetchProbe: 1
+            RemoveScheduledInstructions: global_prefetch_b8
         - PrefetchGL2: 2
           StinkyTofuParameters:
             Gl2PrefetchProbe: 1

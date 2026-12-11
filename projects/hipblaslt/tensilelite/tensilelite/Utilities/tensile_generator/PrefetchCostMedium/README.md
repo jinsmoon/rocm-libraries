@@ -5,17 +5,22 @@ split `s_wait_dscnt`) and brings its tile into GL2 ahead of the `tensor_load` th
 PrefetchGL2 0 against the default only shows the net of the two. This set separates them on the
 medium perf kernels (`perf_yamls/gfx1250/medium`: bbs, f8, mxf4; single-stage loop body, HalfPLR
 0, PrefetchGL2 2, 2048 x 2048 x 65536) with a third kernel that keeps the cost and drops the
-benefit.
+benefit, and a fourth that also drops the prefetch instructions, which splits the cost into the
+address code and the prefetches themselves.
 
 ## Kernels per config
 
-One ForkParameters group builds each perf kernel three ways, measured in one Tensile client run:
+One ForkParameters group builds each perf kernel four ways, measured in one Tensile client run:
 
 | label | fork | time |
 |---|---|---|
-| `ref` | PrefetchGL2 2 (the perf YAML) | base + cost - benefit |
-| `probe` | PrefetchGL2 2, `StinkyTofuParameters: {Gl2PrefetchProbe: 1}` | base + cost |
+| `ref` | PrefetchGL2 2 (the perf YAML) | base + code + prefetch - benefit |
+| `probe` | PrefetchGL2 2, `StinkyTofuParameters: {Gl2PrefetchProbe: 1}` | base + code + prefetch |
+| `nopf` | probe + `RemoveScheduledInstructions: global_prefetch_b8` | base + code |
 | `pgl0` | PrefetchGL2 0, `StinkyTofuParameters: {Gl2PrefetchProbe: 0}` | base |
+
+code is the prefetch address and guard code and the schedule changes it brings; prefetch is the
+`global_prefetch_b8` instructions themselves and their GL2 requests.
 
 `Gl2PrefetchProbe 1` (experiment only, `Components/GL2Prefetch.py` `costProbe`) sets the prefetch
 address increment to 0. Every prefetch then fetches the lines of the first one again (tile 0 of
@@ -25,10 +30,17 @@ its GL2 requests, but no prefetch brings a tile ahead. The 0 is written `lit(0)`
 increment was a literal, so the code keeps its size. `Gl2PrefetchProbe 0` changes nothing; it only
 tags the pgl0 kernel name (`_STP_Gl2PrefetchProbe0`, the probe `_STP_Gl2PrefetchProbe1`).
 
+`RemoveScheduledInstructions` (StinkyTofu, experiment only) takes the probe's
+`global_prefetch_b8` out after the scheduler and waitcnt insertion, before the passes that read
+the final order (cluster barrier, VGPR MSB, `s_wait_alu`, `s_delay_alu`, hazards). nopf thus
+keeps the probe's schedule, address code and guard code, with no prefetch and no GL2 request; the
+`s_set_vgpr_msb` and `s_wait_alu` the prefetches needed go away with them. The kernel entry
+prologue's `global_prefetch_b8` (every gfx1250 kernel has one, pgl0 too) is added later and kept.
+
 ## Configs (`configs/`)
 
-`configs/<kernel>.yaml` (fwd: ref, probe, pgl0) and `configs/<kernel>_rev.yaml` (rev: pgl0, probe,
-ref), written by `prefetch_cost_medium.py make` from the perf YAML:
+`configs/<kernel>.yaml` (fwd: ref, probe, nopf, pgl0) and `configs/<kernel>_rev.yaml` (rev: pgl0,
+nopf, probe, ref), written by `prefetch_cost_medium.py make` from the perf YAML:
 
 - the perf YAML's kernel, problem size and `GlobalParameters` (warm-ups, enqueues per sync, data
   init, host timer, default sleep);
@@ -38,10 +50,13 @@ ref), written by `prefetch_cost_medium.py make` from the perf YAML:
 - `PrefetchGL2` leaves the fork list for the group above.
 
 `prefetch_cost_medium.py check` (CPU only) builds each fwd config with `Tensile --cpu-only` and
-checks: three kernels (ref, probe, pgl0); the probe's main loop is the same as ref's and its
-address increment differs; ref has prefetches in the main loop and pgl0 has none. It lists every
-other probe line that differs from ref (for mxf4: two `s_prefetch_inst_pc_rel` in the epilogue,
-placed by StinkyTofu's code size estimate).
+checks: four kernels (ref, probe, nopf, pgl0); the probe's main loop is the same as ref's and its
+address increment differs; ref has prefetches in the main loop and pgl0 has none; nopf has only
+the entry prologue's prefetch, and its main loop is the probe's without the prefetches (the
+`s_set_vgpr_msb`, `s_wait_alu`, `s_delay_alu`, `s_wait_xcnt` and `s_nop` lines, which the passes
+after the scheduler rewrite, are set aside). It lists every other probe line that differs from
+ref (for mxf4: two `s_prefetch_inst_pc_rel` in the epilogue, placed by StinkyTofu's code size
+estimate) and the MSB / `s_wait_alu` / `s_delay_alu` counts of the probe and nopf main loops.
 
 ## Running (GPU host)
 
@@ -86,11 +101,14 @@ metric is a time ratio - 1 in %, from the same round:
 | metric | ratio | meaning (+) |
 |---|---|---|
 | `cost_pct` | probe / pgl0 - 1 | time the prefetches add; the most a better placement can win back |
+| `code_pct` | nopf / pgl0 - 1 | time their address and guard code and its schedule add |
+| `prefetch_pct` | probe / nopf - 1 | time the prefetch instructions and their GL2 requests add |
 | `benefit_pct` | probe / ref - 1 | time their distance saves |
 | `net_pct` | pgl0 / ref - 1 | what PrefetchGL2 2 wins over PrefetchGL2 0 |
 
-Median over rounds 1-3 of fwd and rev. A metric is a difference only when |median| >= 0.5 % and
+code_pct + prefetch_pct is about cost_pct. Median over rounds 1-3 of fwd and rev. A metric is a difference only when |median| >= 0.5 % and
 all six rounds have the same sign; otherwise "within noise".
 
 The probe prefetches hit the same lines (tile 0) in every iteration, where the default prefetches
-move along K. If the probe looks odd, check GL2 stalls before reading its cost.
+move along K. If the probe looks odd, check GL2 stalls before reading its cost. prefetch_pct has
+the same caveat: it is the cost of GL2 hits on one tile, not of the default prefetches' misses.

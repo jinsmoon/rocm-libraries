@@ -130,6 +130,7 @@
     X(RegisterAllocationConfig, std::string)      \
     X(RegisterAllocationDump, bool)               \
     X(RemoveInstructions, std::string)            \
+    X(RemoveScheduledInstructions, std::string)   \
     X(CloneList, std::vector<CloneSpec>)          \
     X(DsReadQueueDepth, int)                      \
     X(DsReadDrainLatency, int)                    \
