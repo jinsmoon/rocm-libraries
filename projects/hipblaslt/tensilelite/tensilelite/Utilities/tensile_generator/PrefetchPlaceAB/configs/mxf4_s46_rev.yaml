@@ -25,7 +25,7 @@ GlobalParameters:
   KeepBuildTmp: false
   PrintLevel: 2
   SkipSlowSolutionRatio: 0.0
-  RotatingBufferSize: 256
+  RotatingBufferSize: 1024
   NumBenchmarks: 4
   CSVMergeSameProblemID: false
 BenchmarkProblems:

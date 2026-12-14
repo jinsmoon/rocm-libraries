@@ -26,6 +26,7 @@ GlobalParameters:
   NumBenchmarks: 4
   CSVMergeSameProblemID: false
   SkipSlowSolutionRatio: 0.0
+  RotatingBufferSize: 1024
 BenchmarkProblems:
 - - OperationType: GEMM
     DataType: F8

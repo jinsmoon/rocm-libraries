@@ -14,7 +14,8 @@ last ds_load of the stage its barrier closes) on nine kernels, two kernels per T
 | mxf8_medium | perf_yamls/gfx1250/medium | A/A: HalfPLR body, value 3 does not apply (asm identical) | 1 / 1 |
 
 Settings: each source's GlobalParameters with NumBenchmarks 4, one row per round, no validation (the OOB
-configs carry the oob-pool settings, not the exact-tuning ones). Forward (`<kernel>.yaml`, dev then v3) and
+configs carry the oob-pool settings, not the exact-tuning ones), and RotatingBufferSize at least 1024 MB so every
+run is cold in GL2 (`check` prints the input size, the rotating copies and the cold state per kernel). Forward (`<kernel>.yaml`, dev then v3) and
 reverse (`<kernel>_rev.yaml`) configs; rounds 1-3 are used. The configs are committed; `make` is only needed
 to regenerate them.
 
@@ -31,13 +32,13 @@ python3 prefetch_place_ab.py status
 python3 prefetch_place_ab.py collect                  # results/rounds.csv, results/summary.csv
 ```
 The client uses device 0 of what it sees (ROCR_VISIBLE_DEVICES, or the launcher). One GPU job at a time.
-Bring back `results/rounds.csv` and `results/summary.csv`. `collect` reports `v3_vs_dev_pct` = v3 / dev - 1
-per round (+ = value 3 slower).
+Bring back `results/rounds.csv` and `results/summary.csv`. `collect` reports `v3_gain_pct` = dev / v3 - 1
+per round (+ = value 3 faster).
 
 ## Predictions (registered before the run)
-Noise 0.5 %; A/A noise from mxf8_medium.
+Noise 0.5 %; A/A noise from mxf8_medium. Signs: + = value 3 faster.
 - ctl-f8 (ds-flow rule): f8_medium clearly faster with v3 (replicates +1.9 / +2.0 %).
-- floor-b (develop floor): bbs_medium, mxf4_medium, c12_s5, c18_s0, mxf4_s46 not slower than +0.5 %.
+- floor-b (develop floor): bbs_medium, mxf4_medium, c12_s5, c18_s0, mxf4_s46 no worse than −0.5 %.
 - r1-b (request overlap): c12_s5, c18_s0, mxf4_s46 faster with v3 (develop puts the prefetch 2 cycles before
   the TDM).
 - r1-bbs (request overlap): bbs_medium faster; at most ~0.44 %, expected inconclusive at this noise.

@@ -9,7 +9,10 @@ Each kernel config builds one kernel twice in one Tensile client run (one Stinky
        window of the last ds_load of the stage its barrier closes (experiment option)
 kernels.csv lists the kernels: a perf YAML (path under tensile_generator/) or an OOB config
 (oob:<name>, read from --oob-root at make time). Settings: the source's, with the overrides below;
-forward and reverse order; rounds 1+ (round 0 dropped). Metric v3_vs_dev_pct = v3 / dev - 1 (+ = v3 slower).
+forward and reverse order; rounds 1+ (round 0 dropped). Metric v3_gain_pct = dev / v3 - 1 (+ = v3 faster).
+Cold GL2: RotatingBufferSize is raised to at least ROTATING_MB so each launch reads inputs the previous launch
+did not leave in GL2; check reports, per kernel, the input bytes, the rotating copies, and whether the run is
+cold (two or more copies, or inputs of at least twice the GL2 capacity).
 
   make                 write configs/<kernel>.yaml and configs/<kernel>_rev.yaml (CPU)
   check   [NAME ...]   Tensile --cpu-only per fwd config: two kernels, whether their main loops differ,
@@ -47,6 +50,8 @@ CONFIGS = HERE / "configs"
 VARIANTS = [{}, {"SingleStagePrefetchPlace": 3}]
 LABELS = ["dev", "v3"]
 V3_TAG = "SingleStagePrefetchPlace3"
+ROTATING_MB = 1024
+GL2_MB = 192  # gfx1250 MI450: 96 MB per AID, two AIDs
 OVERRIDES = {"NumBenchmarks": 4, "CSVMergeSameProblemID": False, "PrintWinnersOnly": False,
              "NumElementsToValidate": 0, "NumElementsToValidateWinner": 0,
              "SkipSlowSolutionRatio": 0.0, "KeepBuildTmp": False}
@@ -75,6 +80,7 @@ def cmd_make(a):
             src = GENERATOR / k["source"]
         cfg = load(src)
         gp = dict(cfg["GlobalParameters"], **OVERRIDES)
+        gp["RotatingBufferSize"] = max(int(gp.get("RotatingBufferSize") or 0), ROTATING_MB)
         stp = dict(gp.get("StinkyTofuModuleOptions") or {})
         stp.pop("SingleStagePrefetchPlace", None)  # value 0 = develop; the fork below sets it
         if stp:
@@ -142,6 +148,26 @@ def pf_tdm(loop):
     return min(min([t for t in tl if t > p], default=min(tl) + last) - p for p in pf)
 
 
+BPE = {"BBS": (2, 2), "HHS": (2, 2), "F8F8S": (1, 1), "F4F8S": (0.5, 1), "F8F4S": (1, 0.5), "F4F4S": (0.5, 0.5)}
+
+
+def cold_state(name, kname):
+    """Input MB, rotating copies, cold or not, from the fwd config and the kernel name (MX scales ignored)."""
+    cfg = load(CONFIGS / f"{name}.yaml")
+    rot = int(cfg["GlobalParameters"].get("RotatingBufferSize") or 0)
+    final = cfg["BenchmarkProblems"][0][1]["BenchmarkFinalParameters"]
+    exact = next(f["ProblemSizes"][0]["Exact"] for f in final if "ProblemSizes" in f)
+    m, n, b, k = exact[:4]
+    tag = re.match(r"Cijk_[A-Za-z]+_[A-Za-z]+_([A-Z0-9]+?)(?:_|$)", kname)
+    bpe_a, bpe_b = BPE.get(tag.group(1) if tag else "", (None, None))
+    if bpe_a is None:
+        return "inputs ? (unknown type)"
+    mb = (m * k * bpe_a + n * k * bpe_b) * b / 2**20
+    copies = max(1, -(-rot // max(1, int(mb)))) if rot else 1
+    cold = copies >= 2 or mb >= 2 * GL2_MB
+    return f"inputs {mb:.0f} MB, rotating {rot} MB -> {copies} copies: {'cold' if cold else 'NOT cold'}"
+
+
 def cmd_check(a):
     out_root = pathlib.Path(a.out).resolve()
     bad = 0
@@ -153,10 +179,11 @@ def cmd_check(a):
                 subprocess.run([sys.executable, str(TENSILE), "--cpu-only", "--gpu-targets", "gfx1250",
                                 str(CONFIGS / f"{name}.yaml"), str(out), "--global-parameters", "KeepBuildTmp=True"],
                                stdout=fh, stderr=subprocess.STDOUT, cwd=TENSILE_DIR.parent)
-        loops = {}
+        loops, kname = {}, ""
         for f in out.glob("1_BenchmarkProblems/*/00_Final/caches/*/source/build_tmp/SOURCE/assembly/*.s"):
             text = f.read_text()
-            loops[label(GLOBL.search(text).group(1))] = [
+            kname = GLOBL.search(text).group(1)
+            loops[label(kname)] = [
                 LOOPLABEL.sub(r"label_\1_X", l.split("//")[0].rstrip()) for l in main_loop(text)
             ], pf_tdm(main_loop(text))
         if sorted(loops) != sorted(LABELS):
@@ -165,7 +192,7 @@ def cmd_check(a):
             continue
         same = loops["dev"][0] == loops["v3"][0]
         print(f"OK  {name}: main loop {'identical' if same else 'differs'}; prefetch -> tensor_load "
-              f"dev {loops['dev'][1]} / v3 {loops['v3'][1]} sched cyc")
+              f"dev {loops['dev'][1]} / v3 {loops['v3'][1]} sched cyc; {cold_state(name, kname)}")
     sys.exit(1 if bad else 0)
 
 
@@ -328,9 +355,9 @@ def cmd_collect(a):
             for run, t in sorted(by_run.items()):
                 if set(t) != set(LABELS):
                     raise SystemExit(f"{name}{suffix}: run {run} has {sorted(t)}")
-                pct = (t["v3"] / t["dev"] - 1) * 100
+                pct = (t["dev"] / t["v3"] - 1) * 100  # + = v3 faster
                 rows.append({"kernel": name, "order": order, "run": run, "dev_us": t["dev"], "v3_us": t["v3"],
-                             "v3_vs_dev_pct": round(pct, 3), "used": run >= 1})
+                             "v3_gain_pct": round(pct, 3), "used": run >= 1})
                 if run >= 1:
                     vals.setdefault(order, []).append(pct)
         if not vals:
@@ -352,7 +379,7 @@ def cmd_collect(a):
             w.writeheader()
             w.writerows(data)
     for s in summary:
-        print(f"{s['kernel']:12} v3_vs_dev median {s['median_pct']:>7} [{s['min_pct']}, {s['max_pct']}] "
+        print(f"{s['kernel']:12} v3_gain median {s['median_pct']:>7} [{s['min_pct']}, {s['max_pct']}] "
               f"fwd {s['fwd_median_pct']} rev {s['rev_median_pct']}  {s['verdict']}")
     print(f"-> {out_root / 'summary.csv'}, {out_root / 'rounds.csv'}")
 
