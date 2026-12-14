@@ -924,10 +924,14 @@ class CDNA5ReadyQueue : public ReadyQueue {
     int blockPrefetchLead_ = 0;
     // Earliest WMMA count at which each prefetch may issue (blockPrefetchLead_).
     std::unordered_map<const StinkyInstruction*, int> prefetchEarliestWmma_;
-    // Single-stage loop body (tensilelite: no HalfPLR), signalled by a short prefetch lead.
+    // dagFeatures.loopBody is SingleStage (tensilelite: no HalfPLR); set in onInit.
+    bool singleStageBody_ = false;
+    // dagFeatures.loopBody is MultiStage (tensilelite: HalfPLR) and the block's stages have at
+    // least StageWmmaCounter::kVsrcAnyCountMinStageWmmas WMMAs; set in onInit.
+    bool vsrcAnyCount_ = false;
+    // Single-stage loop body with a prefetch lead: the whole group goes in the load's window.
     bool singleStageLoop() const {
-        const int lead = blockPrefetchLead_;
-        return lead > 0 && lead < StageWmmaCounter::kSingleStageLeadBelow;
+        return blockPrefetchLead_ > 0 && singleStageBody_;
     }
     // Issued now, `node` would cost an s_wait_alu: the scoreboard needs more instructions between
     // its address VALUs and it to hide the va_vdst wait. Only WMMAs are counted so far.
@@ -1023,9 +1027,7 @@ class CDNA5ReadyQueue : public ReadyQueue {
         if (strict < 0) return false;
         // Multi-stage loops: any vm_vsrc wait drains older LDS reads, so it is strict at any
         // count. Single-stage loops run ds_loads up to the barrier and keep the count rule.
-        const int lead = blockPrefetchLead_;
-        const bool vsrcAlways = lead >= StageWmmaCounter::kSingleStageLeadBelow;
-        const bool strictWait = (need.vmVsrc >= 0 && (vsrcAlways || need.vmVsrc <= strict)) ||
+        const bool strictWait = (need.vmVsrc >= 0 && (vsrcAnyCount_ || need.vmVsrc <= strict)) ||
                                 (need.vaVdst >= 0 && need.vaVdst <= strict);
         if (!strictWait || unblocksWork(node, 3) || feedsPrefetch(node, 2)) return false;
         for (int w : barrierWaitWindows_) {
@@ -3069,9 +3071,12 @@ void CDNA5ReadyQueue::onInit(IRList::iterator regionStart, IRList::iterator regi
         stage.add(*inst);
         if (!formWmma_ && isMatrixInstruction(*inst)) formWmma_ = inst;
     }
+    singleStageBody_ = feats.loopBody == PassFeatureConfig::LoopBody::SingleStage;
+    vsrcAnyCount_ = feats.loopBody == PassFeatureConfig::LoopBody::MultiStage &&
+                    !stage.shortStage(StageWmmaCounter::kVsrcAnyCountMinStageWmmas);
     blockPrefetchLead_ =
         stage.effectiveLead(stage.requestedLead(feats.prefetchLeadWmmas, feats.prefetchLeadCycles),
-                            feats.prefetchLeadMinStageWmmas);
+                            feats.prefetchLeadMinStageWmmas, singleStageBody_);
     waitAlu_ =
         feats.waitAluScoreboard || feats.waitAluHoldStrictCount >= 0
             ? std::make_unique<WaitAluTracker>(
@@ -4122,14 +4127,33 @@ void CDNA5ReadyQueue::onInitRegion(IRList::iterator regionStart, IRList::iterato
     // lead - k * lead / n (20, 15, 10, 5 for 4). The load issues right after its barrier,
     // so the barrier's planned WMMA window stands in for the load's. A prefetch whose load
     // or barrier is not in this region is left free.
-    prefetchEarliestWmma_.clear();
     barrierWaitWindows_.clear();
     for (const auto& [barrier, window] : barrierWmmaThresholds_)
         if (isBarrierWait(*barrier)) barrierWaitWindows_.push_back(window);
     std::sort(barrierWaitWindows_.begin(), barrierWaitWindows_.end());
     const int lead = blockPrefetchLead_;
     std::unordered_map<const StinkyInstruction*, int> loadPlannedWindow;
-    if (!barrierWmmaThresholds_.empty()) {
+    // Load window -> the tensor_loads planned there and the prefetches grouped with them.
+    std::map<int, std::vector<StinkyInstruction*>> loadsByWindow;
+    std::map<int, std::vector<StinkyInstruction*>> prefetchesByWindow;
+    // Closing barrier -> window of the last ds_load of the stage it closes, as raiseStageAnchors
+    // predicts it (before the drain). Filled by planDsSpread.
+    std::unordered_map<const StinkyInstruction*, int> stageLastDsWindow;
+    // Load window -> window its single-stage prefetch group is pinned to.
+    std::map<int, int> pinWindowOfLoad;
+    // raisedBarrier: a load goes behind the latest barrier of the run in front of it. The stage
+    // anchors raise only the barrier the stage's ds_loads reach (the signal), not the wait that
+    // follows it, which then still stands at the window first planned.
+    // atLastDs: a single-stage group is pinned to the window of the last ds_load of the stage the
+    // run closes, not to the barrier: past the stage's ds_loads, as early before the load as they
+    // allow.
+    auto planPrefetchPins = [&](bool raisedBarrier, bool atLastDs) {
+        prefetchEarliestWmma_.clear();
+        loadPlannedWindow.clear();
+        loadsByWindow.clear();
+        prefetchesByWindow.clear();
+        pinWindowOfLoad.clear();
+        if (barrierWmmaThresholds_.empty()) return;
         std::vector<StinkyInstruction*> order;
         for (IRList::iterator it = regionStart; it != regionEnd; ++it)
             if (auto* inst = dyn_cast<StinkyInstruction>(it.getNodePtr())) order.push_back(inst);
@@ -4137,21 +4161,48 @@ void CDNA5ReadyQueue::onInitRegion(IRList::iterator regionStart, IRList::iterato
         int loadWindow = -1;  // -2: saw a tensor_load, waiting for its barrier
         std::map<int, std::vector<StinkyInstruction*>> byLoad;  // load window -> prefetches
         std::vector<StinkyInstruction*> pendingLoads;
+        bool barrierRun = false;  // on the barriers right in front of the pending loads
+        int runLastDs = -1;       // latest stage end among the run's closing barriers
+        auto noteLastDs = [&](const StinkyInstruction* barrier) {
+            auto ds = stageLastDsWindow.find(barrier);
+            if (ds != stageLastDsWindow.end()) runLastDs = std::max(runLastDs, ds->second);
+        };
+        auto settleLoads = [&]() {
+            for (StinkyInstruction* tl : pendingLoads) {
+                loadPlannedWindow[tl] = loadWindow;
+                loadsByWindow[loadWindow].push_back(tl);
+            }
+            pinWindowOfLoad[loadWindow] =
+                atLastDs && runLastDs >= 0 ? std::min(runLastDs, loadWindow) : loadWindow;
+            pendingLoads.clear();
+            barrierRun = false;
+            runLastDs = -1;
+        };
         for (auto it = order.rbegin(); it != order.rend(); ++it) {
             StinkyInstruction* inst = *it;
+            auto th = barrierWmmaThresholds_.find(inst);
+            if (barrierRun) {
+                if (th != barrierWmmaThresholds_.end()) {
+                    loadWindow = std::max(loadWindow, th->second);
+                    noteLastDs(inst);
+                    continue;
+                }
+                settleLoads();
+            }
             if (isTensorLoad(*inst)) {
                 pendingLoads.push_back(inst);
                 loadWindow = -2;
-            } else if (loadWindow == -2) {
-                auto th = barrierWmmaThresholds_.find(inst);
-                if (th != barrierWmmaThresholds_.end()) {
-                    loadWindow = th->second;
-                    for (StinkyInstruction* tl : pendingLoads) loadPlannedWindow[tl] = loadWindow;
-                    pendingLoads.clear();
-                }
+            } else if (loadWindow == -2 && th != barrierWmmaThresholds_.end()) {
+                loadWindow = th->second;
+                noteLastDs(inst);
+                if (raisedBarrier)
+                    barrierRun = true;
+                else
+                    settleLoads();
             }
             if (isGlobalPrefetch(*inst) && loadWindow >= 0) byLoad[loadWindow].push_back(inst);
         }
+        if (barrierRun) settleLoads();
         // The windows every tensor_load of this region is planned at, newest first. A lead walks
         // its group back from its OWN load, which with one load per movement can carry it onto
         // another movement's -- two memory issues one window apart, down the same path. The
@@ -4174,8 +4225,10 @@ void CDNA5ReadyQueue::onInitRegion(IRList::iterator regionStart, IRList::iterato
             for (int k = 0; k < n; ++k) {
                 // A single-stage loop, or a stage too short for a lead, puts the whole group in the
                 // load's window.
+                const auto pin = pinWindowOfLoad.find(window);
+                const int pinWindow = pin != pinWindowOfLoad.end() ? pin->second : window;
                 int earliest = singleStageLoop() || lead <= 0
-                                   ? std::max(0, window)
+                                   ? std::max(0, pinWindow)
                                    : std::max(0, window - lead + k * lead / n);
                 for (int planned : otherLoadWindows)
                     if (planned != window && earliest > planned - loadGap &&
@@ -4186,7 +4239,9 @@ void CDNA5ReadyQueue::onInitRegion(IRList::iterator regionStart, IRList::iterato
                                      << " earliest=" << earliest << " loadGap=" << loadGap << "\n");
             }
         }
-    }
+        prefetchesByWindow = std::move(byLoad);
+    };
+    planPrefetchPins(false, false);
 
     // Deadline per filler: the planned window of the nearest consumer it feeds, minus the
     // chain hops still to go. A ds_load is planned at its ordinal's even-spread window; it only
@@ -4455,6 +4510,7 @@ void CDNA5ReadyQueue::onInitRegion(IRList::iterator regionStart, IRList::iterato
                     if (barrierDrainDropped_.count(barrier) != 0) group.dropped = true;
             }
             bool raised = false;
+            stageLastDsWindow.clear();
             for (auto& entry : groups) {
                 Group& group = entry.second;
                 const int issueWindows =
@@ -4466,6 +4522,10 @@ void CDNA5ReadyQueue::onInitRegion(IRList::iterator regionStart, IRList::iterato
                 const int predicted =
                     std::max(group.earliest,
                              std::max(group.start + issueWindows, creditFreeWindow(lastBatch)));
+                for (StinkyInstruction* barrier : group.barriers) {
+                    int& lastDs = stageLastDsWindow[barrier];
+                    lastDs = std::max(lastDs, predicted);
+                }
                 const int drain = group.dropped ? 0 : std::max(0, group.drain);
                 const int anchored = std::min(predicted + drain, wmmaTotalThisRegion_);
                 for (StinkyInstruction* barrier : group.barriers) {
@@ -4516,6 +4576,36 @@ void CDNA5ReadyQueue::onInitRegion(IRList::iterator regionStart, IRList::iterato
             ? hwDsReadCreditLifetime()
             : 0;
     planDsSpread();
+    // Single-stage loop body (experiment, SingleStagePrefetchPlace): the pins above came from the
+    // barrier windows as first planned, and the stage anchors may have raised those barriers
+    // since. A group pinned to the old window lands among the stage's last ds_loads, the
+    // Prefetch level takes their slots, and the barrier and the tensor_load slip behind them.
+    // Re-pin from the raised windows (1), and also order each prefetch after the tensor_load of
+    // its group (2), so its GL2 requests do not queue ahead of that load. 3 pins the group at the
+    // window of the stage's last ds_load instead: no ds_load slot taken, and the drain windows
+    // between it and the barrier stay ahead of the load for the group's GL2 requests.
+    if (dagFeatures.singleStagePrefetchPlace > 0 && singleStageLoop()) {
+        planPrefetchPins(true, dagFeatures.singleStagePrefetchPlace == 3);
+        for (unsigned id = 0; id < deps.dag.nodes.size(); ++id) {
+            const StinkyInstruction* inst = deps.dag.nodes[id].inst;
+            if (isGlobalPrefetch(*inst)) {
+                auto it = prefetchEarliestWmma_.find(inst);
+                planned[id] = it != prefetchEarliestWmma_.end() ? it->second : 0;
+            } else if (isTensorLoad(*inst)) {
+                auto it = loadPlannedWindow.find(inst);
+                if (it != loadPlannedWindow.end()) planned[id] = it->second;
+            }
+        }
+        if (dagFeatures.singleStagePrefetchPlace == 2)
+            for (const auto& [window, prefetches] : prefetchesByWindow)
+                for (StinkyInstruction* tl : loadsByWindow[window])
+                    for (StinkyInstruction* pf : prefetches) {
+                        deps.requestedConstraints.emplace_back(tl, pf);
+                        PASS_DEBUG(std::cerr << "[CDNA5 singleStagePrefetchPlace] load=" << tl
+                                             << " -> prefetch=" << pf << " window=" << window
+                                             << "\n");
+                    }
+    }
     // The loop header owns the policy decision. Later barrier resets reuse it rather than
     // switching scheduling policy from one segment to the next.
     if (wmmaQueueFillPending_ && !loopQueueFillPolicy_.has_value())

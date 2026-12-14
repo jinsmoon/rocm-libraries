@@ -232,10 +232,14 @@ bool buildGfx1250Pipeline(ModulePassManager& mpm, StinkyAsmModule& module, const
                 passFeatureConfig.dagFeatures.waitAluHoldStrictCount =
                     moduleOptions.EnableESM2 ? moduleOptions.WaitAluHoldStrictCount : -1;
                 passFeatureConfig.dagFeatures.waitAluScoreboard = moduleOptions.EnableESM2;
+                passFeatureConfig.dagFeatures.loopBody =
+                    static_cast<PassFeatureConfig::LoopBody>(moduleOptions.LoopBody);
                 passFeatureConfig.dagFeatures.prefetchLeadWmmas = moduleOptions.PrefetchLeadWmmas;
                 passFeatureConfig.dagFeatures.prefetchLeadCycles = moduleOptions.PrefetchLeadCycles;
                 passFeatureConfig.dagFeatures.prefetchLeadMinStageWmmas =
                     moduleOptions.PrefetchLeadMinStageWmmas;
+                passFeatureConfig.dagFeatures.singleStagePrefetchPlace =
+                    moduleOptions.SingleStagePrefetchPlace;
                 passFeatureConfig.dagFeatures.warGateWmmas = moduleOptions.WarGateWmmas;
                 if (moduleOptions.DsReadOrder >= 0)
                     passFeatureConfig.dagFeatures.dsReadOrder =
@@ -282,6 +286,15 @@ bool buildGfx1250Pipeline(ModulePassManager& mpm, StinkyAsmModule& module, const
         }
 
         PB.applyExtensionPoint(PipelineExtensionPoint::AfterRegionPasses, pm, module);
+
+        // Experiment only: drop these instructions from the scheduled stream, before the passes
+        // that read the final order (cluster barrier, VGPR MSB, s_wait_alu, s_delay_alu,
+        // hazards), so they legalize the stream without them and the kernel entry prologue
+        // added later is kept. Off unless ModuleOptions.RemoveScheduledInstructions is set.
+        if (auto pass = createRemoveInstructionPass(moduleOptions.RemoveScheduledInstructions,
+                                                    module.getFunctions())) {
+            pm.addPass(std::move(pass));
+        }
 
         // Cluster-barrier insertion (kernel scope) — runs at every OptLevel when
         // the module opts in. Must precede InsertVgprMsbPass so the new

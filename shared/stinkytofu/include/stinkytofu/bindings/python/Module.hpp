@@ -130,6 +130,7 @@
     X(RegisterAllocationConfig, std::string)      \
     X(RegisterAllocationDump, bool)               \
     X(RemoveInstructions, std::string)            \
+    X(RemoveScheduledInstructions, std::string)   \
     X(CloneList, std::vector<CloneSpec>)          \
     X(DsReadQueueDepth, int)                      \
     X(DsReadDrainLatency, int)                    \
@@ -143,8 +144,8 @@
     X(LowerViaLogicalIR, bool)
 
 // Scheduling knobs below default to -1 (= unset), except LockDsReadOrder, EvenSpreadFillers,
-// WaitAluHoldStrictCount, PrefetchLeadWmmas, PrefetchLeadCycles and PrefetchLeadMinStageWmmas,
-// which have fixed defaults and
+// WaitAluHoldStrictCount, LoopBody, PrefetchLeadWmmas, PrefetchLeadCycles and
+// PrefetchLeadMinStageWmmas, which have fixed defaults and
 // are not resolved by the heuristics. Gfx1250Backend resolves unset
 // knobs via SchedulingKnobHeuristics before DAG scheduling / cluster-barrier insertion (user value
 // wins; degenerate main-loop IR falls back to the static default). See
@@ -158,9 +159,11 @@
     X(EvenSpreadFillers, bool, true)                                                               \
     X(WaitAluHoldStrictCount, int, 2)     /* hold s_wait_alu count <= N to next barrier wait */    \
     X(WarGateWmmas, int, -1)              /* WMMA src -> ds_load overwrite gap; -1 = derived */    \
+    X(LoopBody, int, 2)                   /* 0 unknown, 1 single-stage, 2 multi-stage (HalfPLR) */ \
     X(PrefetchLeadWmmas, int, 25)         /* 0 = prefetch issues when ready */                     \
     X(PrefetchLeadCycles, int, 0)         /* > 0: lead in cycles, replaces PrefetchLeadWmmas */    \
     X(PrefetchLeadMinStageWmmas, int, 64) /* shorter stages run with no lead */                    \
+    X(SingleStagePrefetchPlace, int, 0)   /* experiment: 1 barrier, 2 after load, 3 last ds */      \
     X(DsSpread, bool, true)               /* even ds_load spread over the WMMAs */                 \
     X(DsBatchWmmas, int, 4)               /* WMMAs per ds_load pacing batch */                     \
     X(DsCatchUpMode, int, 0)              /* 0 Manual, 1 Auto */                                   \

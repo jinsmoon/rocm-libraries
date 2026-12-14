@@ -1,6 +1,6 @@
-# RUN: %stinkytofu-opt --arch gfx1250 %s --StinkyBuildImplicitDependencyPass --StinkyDAGSchedulerPass --prefetch-lead-wmmas=2 --print-output
+# RUN: %stinkytofu-opt --arch gfx1250 %s --StinkyBuildImplicitDependencyPass --StinkyDAGSchedulerPass --loop-body=1 --prefetch-lead-wmmas=2 --print-output
 #
-# Single-stage lead on a stage shorter than PrefetchLeadMinStageWmmas (64 by default).
+# Single-stage loop body (LoopBody 1) with a lead, on a stage shorter than PrefetchLeadMinStageWmmas (64 by default).
 # The group is released at the tensor_load's window. It does not hold the stage barrier:
 # once that window is reached, the barrier issues before the prefetch. A multi-stage lead
 # is dropped here (dag_prefetch_lead_short_stage.stir).

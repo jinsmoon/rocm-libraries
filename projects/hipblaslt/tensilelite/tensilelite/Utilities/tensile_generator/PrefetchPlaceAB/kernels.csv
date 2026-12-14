@@ -1,0 +1,10 @@
+name,source,case,note
+bbs_medium,perf_yamls/gfx1250/medium/bbs_tn_medium.yaml,b,D>0; develop PF 38 sched cyc before the TDM
+f8_medium,perf_yamls/gfx1250/medium/f8_tn_medium.yaml,f8,control: value 3 = value 1 (+1.9/+2.0 % in E16/E19)
+mxf4_medium,perf_yamls/gfx1250/medium/mxf4_tn_medium.yaml,b,LocalSplitU 2 perf yaml (#17668); develop PF 52 sched cyc before the TDM
+c12_s5,oob:category_12__pure_padded__gfx1250_Cijk_Alik_Bljk_BBS_BH_UserArgs__s5,b,D>0; develop PF 2 sched cyc before the TDM
+c18_s0,oob:category_18__fused__gfx1250_Cijk_Alik_Bljk_BBS_BH_Bias_HA_S_SAV_UserArgs__s0,b,D>0; develop PF 2 sched cyc before the TDM
+mxf4_s46,oob:MXf4__gfx1250_Cijk_Alik_Bljk_F4F8S_MXAE8B32_MXBE8B32_BH_UserArgs__s46,b,D>0; develop PF 2 sched cyc before the TDM
+mab_bbs,perf_yamls/gfx1250/mab/bbs_tn_mab.yaml,c,D=0; value 3 moves the PF behind s_wait_tensorcnt
+w96_mab_f8,perf_yamls/gfx1250_96wgp/mab/f8_tn_mab.yaml,c,D=0; value 3 moves the PF behind the barrier-window waits
+mxf8_medium,perf_yamls/gfx1250/medium/mxf8_tn_medium.yaml,aa,HalfPLR (multi-stage): value 3 does not apply (A/A)

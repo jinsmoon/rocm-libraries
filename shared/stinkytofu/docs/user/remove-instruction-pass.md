@@ -63,6 +63,16 @@ Comma-separated values remove multiple opcodes, for example:
 
 Leave `RemoveInstructions` unset or as `""` to keep the pass disabled.
 
+### After scheduling: `RemoveScheduledInstructions` (experiment)
+
+`RemoveScheduledInstructions` takes the same comma-separated mnemonics but runs the pass right
+after the region passes (scheduler, waitcnt insertion), before the kernel-scope passes that read
+the final order: cluster barrier, VGPR MSB, `s_wait_alu`, `s_delay_alu`, the hazard passes. The
+rest of the schedule stays as it was, and those passes legalize the stream without the removed
+instructions (a `vm_vsrc` count, for example, no longer counts them). The kernel entry prologue,
+added later, is kept. Used to measure what an instruction class costs in a fixed schedule, e.g.
+`"RemoveScheduledInstructions": "global_prefetch_b8"`.
+
 ### Programmatic C++ API
 
 ```cpp
