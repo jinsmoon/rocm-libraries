@@ -50,6 +50,7 @@ target_sources(stinkytofu_objs PRIVATE
     RaiseVgprMsbPass.cpp
     RemoveDelayAluPass.cpp
     RemoveInstructionPass.cpp
+    PrefetchMovePass.cpp
     InsertDelayAluPass.cpp
     LoopRegionRemarkPass.cpp
     RemoveWaitAluPass.cpp

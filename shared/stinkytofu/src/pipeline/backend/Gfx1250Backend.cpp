@@ -61,6 +61,7 @@
 #include "stinkytofu/transforms/asm/PrefetchBridgeSubstitutionPass.hpp"
 #include "stinkytofu/transforms/asm/RegionClonePass.hpp"
 #include "stinkytofu/transforms/asm/RemoveDelayAluPass.hpp"
+#include "stinkytofu/transforms/asm/PrefetchMovePass.hpp"
 #include "stinkytofu/transforms/asm/RemoveInstructionPass.hpp"
 #include "stinkytofu/transforms/asm/RemoveWaitAluPass.hpp"
 #include "stinkytofu/transforms/asm/SetMatrixReusePass.hpp"
@@ -282,6 +283,13 @@ bool buildGfx1250Pipeline(ModulePassManager& mpm, StinkyAsmModule& module, const
         }
 
         PB.applyExtensionPoint(PipelineExtensionPoint::AfterRegionPasses, pm, module);
+
+        // Experiment only: move the GL2 prefetches in the scheduled stream (after wait-count
+        // insertion, before the passes that read the final order). Off unless
+        // ModuleOptions.PrefetchMove is 1, 2 or 3.
+        if (auto pass = createPrefetchMovePass(moduleOptions.PrefetchMove, module.getFunctions())) {
+            pm.addPass(std::move(pass));
+        }
 
         // Cluster-barrier insertion (kernel scope) — runs at every OptLevel when
         // the module opts in. Must precede InsertVgprMsbPass so the new

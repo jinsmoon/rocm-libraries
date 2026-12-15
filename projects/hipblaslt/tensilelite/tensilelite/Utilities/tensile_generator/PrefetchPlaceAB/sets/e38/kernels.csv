@@ -1,0 +1,6 @@
+name,source,case,note
+c14_s2,config:sets/e38/src/c14_s2.yaml,D=0,E26: value 3 (prefetch at the tensor_load) -3.03 %
+c15_s3,config:sets/e38/src/c15_s3.yaml,D=0,E26: value 3 -0.89 %
+w96_mab_bbs,config:sets/e38/src/w96_mab_bbs.yaml,D=0,E26: value 3 -0.20 %; same loop shape as c15_s3
+mab_bbs,config:sets/e38/src/mab_bbs.yaml,D=0,E25: value 3 -0.25 %
+aa_c14_pgl0,config:sets/e38/src/c14_s2_pgl0.yaml,aa,c14_s2 without prefetch: the four variants are identical (A/A)
