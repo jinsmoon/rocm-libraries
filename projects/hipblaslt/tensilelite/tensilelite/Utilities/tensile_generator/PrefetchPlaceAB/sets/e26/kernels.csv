@@ -1,0 +1,15 @@
+name,source,case,note
+bbs_medium,perf_yamls/gfx1250/medium/bbs_tn_medium.yaml,b,repeat of E25 (+0.84 %) against a cold A/A
+c8_s0,oob:category_8__fused_gemm__gfx1250_Cijk_Alik_Bljk_BBS_BH_Bias_HA_S_SAV_UserArgs__s0,b,D>0; develop PF 3 sched cyc before the TDM
+c17_s7,oob:category_17__pure_lda__gfx1250_Cijk_Alik_Bljk_BBS_BH_UserArgs__s7,b,D>0; develop PF 3 sched cyc before the TDM
+c20_s4,oob:category_20__pure_lda__gfx1250_Cijk_Alik_Bljk_BBS_BH_UserArgs__s4,b,D>0; develop PF 34 sched cyc before the TDM
+mxf4_s29,oob:MXf4__gfx1250_Cijk_Alik_Bljk_F4F8S_MXAE8B32_MXBE8B32_BH_UserArgs__s29,b,D>0; develop PF 27 sched cyc before the TDM
+c11_s1,oob:category_11__fused_gemm__gfx1250_Cijk_Alik_Bljk_BBS_BH_Bias_HA_S_SAV_UserArgs__s1,e,predicted ds end later than the schedule; value 3 moves the PF next to the TDM
+c9_s7,oob:category_9__fused_gemm__gfx1250_Cijk_Alik_Bljk_BBS_BH_Bias_HA_S_SAV_UserArgs__s7,e,predicted ds end later than the schedule; value 3 moves the PF next to the TDM
+c9_s9,oob:category_9__fused_gemm__gfx1250_Cijk_Alik_Bljk_BBS_BH_Bias_HA_S_SAV_UserArgs__s9,e,predicted ds end later than the schedule; value 3 moves the PF next to the TDM
+c9_s1,oob:category_9__fused_gemm__gfx1250_Cijk_Alik_Bljk_BBS_BH_Bias_HA_S_SAV_UserArgs__s1,c,D=0 (W16); value 3 moves the PF next to the TDM
+c14_s2,oob:category_14__gfx1250_Cijk_Alik_Bljk_BBS_BH_Bias_HA_S_SAV_UserArgs__s2,c,D=0 (W8); value 3 moves the PF behind the barrier-window waits
+c15_s3,oob:category_15__gfx1250_Cijk_Alik_Bljk_BBS_BH_Bias_HA_S_SAV_UserArgs__s3,c,D=0 (W32); value 3 moves the PF behind the barrier-window waits
+w96_mab_bbs,perf_yamls/gfx1250_96wgp/mab/bbs_tn_mab.yaml,c,D=0; value 3 moves the PF behind the barrier-window waits
+mxf8_medium,perf_yamls/gfx1250/medium/mxf8_tn_medium.yaml,aa,HalfPLR: value 3 does not apply (A/A)
+maf_bbs,perf_yamls/gfx1250/maf/bbs_tn_maf.yaml,aa,HalfPLR: value 3 does not apply (A/A)

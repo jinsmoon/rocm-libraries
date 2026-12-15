@@ -48,3 +48,33 @@ What it decides: if floor-b and dist-mab hold, the rule to implement pins at the
 has a drain gap (D > 0) and keeps the group before the barrier-run waits where it has none (D = 0). If
 dist-mab fails, D = 0 bodies can follow the last ds_load too. If floor-b fails, pinning at the last ds_load is
 not safe where D > 0.
+
+## Set e26 (experiment E26, `--set e26`)
+Fourteen kernels in `sets/e26/` (kernels.csv, configs/), all cold (RotatingBufferSize 1024 MB; `check` prints it).
+Every dev kernel's asm equals develop's.
+
+| kernel | case | prefetch -> tensor_load, StinkyTofu cycles (dev / v3) |
+|---|---|---|
+| bbs_medium | D > 0, repeat of E25 against a cold A/A | 38 / 104 |
+| c8_s0, c17_s7, c20_s4, mxf4_s29 | D > 0 | 3 / 91, 3 / 86, 34 / 86, 27 / 92 |
+| c11_s1, c9_s9 | predicted ds end later than the schedule: the prefetch moves next to the TDM | 45 / 2, 46 / 3 |
+| c9_s1 | D = 0 (W16), the prefetch moves next to the TDM | 27 / 2 |
+| c9_s7 | small move | 78 / 72 |
+| c14_s2, c15_s3, w96_mab_bbs | D = 0, memory-bound; the prefetch moves behind the barrier-window waits | 199 / 1, 201 / 1, 206 / 1 |
+| mxf8_medium, maf_bbs | A/A: HalfPLR bodies, value 3 does not apply | identical |
+
+```bash
+python3 prefetch_place_ab.py --set e26 build
+python3 prefetch_place_ab.py --set e26 run [--launcher "<GPU guard command> --"]   # repeat until status = done
+python3 prefetch_place_ab.py --set e26 status
+python3 prefetch_place_ab.py --set e26 collect          # results-e26/rounds.csv, results-e26/summary.csv
+```
+Predictions (registered before the run; + = value 3 faster):
+- floor-b: bbs_medium, c8_s0, c17_s7, c20_s4, mxf4_s29 no worse than −0.5 %; r1-b: the same kernels faster.
+- r1-e: c11_s1, c9_s9, c9_s1 clearly slower (the prefetch lands 2-3 cycles before the TDM; cat 9 is
+  concurrency-bound, so the delayed TDM should show).
+- floor-c: c14_s2, c15_s3, w96_mab_bbs no worse than −0.5 % (memory-bound, as the MAB kernels in E25).
+- floor-e7: c9_s7 no worse than −0.5 %.
+What it decides: if r1-e holds, value 3 cannot be the default as is - it needs a guard where the predicted ds end
+is not where the schedule ends it (or the scheduler's ds-end prediction must improve). If floor-b and floor-c hold
+and r1-e fails, value 3 is safe on every measured kind.

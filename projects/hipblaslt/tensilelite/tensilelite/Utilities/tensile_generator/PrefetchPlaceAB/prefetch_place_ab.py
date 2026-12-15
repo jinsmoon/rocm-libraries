@@ -7,6 +7,8 @@ Each kernel config builds one kernel twice in one Tensile client run (one Stinky
   dev  the kernel as develop builds it
   v3   SingleStagePrefetchPlace 3: the prefetch group of a single-stage loop body is pinned to the
        window of the last ds_load of the stage its barrier closes (experiment option)
+A set is a kernel list and its configs: the first set (E25) is kernels.csv and configs/ here, a later one
+sets/<name>/kernels.csv and sets/<name>/configs/ (--set <name>; default output dirs results-<name>, check-<name>).
 kernels.csv lists the kernels: a perf YAML (path under tensile_generator/) or an OOB config
 (oob:<name>, read from --oob-root at make time). Settings: the source's, with the overrides below;
 forward and reverse order; rounds 1+ (round 0 dropped). Metric v3_gain_pct = dev / v3 - 1 (+ = v3 faster).
@@ -45,6 +47,7 @@ GENERATOR = HERE.parent
 TENSILE_DIR = HERE.parents[2]  # .../tensilelite/tensilelite
 TENSILE = TENSILE_DIR / "bin" / "Tensile"
 CLIENT = TENSILE_DIR.parent / "build_tmp" / "tensilelite" / "client" / "tensilelite-client"
+SET_DIR = HERE  # set by --set
 CONFIGS = HERE / "configs"
 
 VARIANTS = [{}, {"SingleStagePrefetchPlace": 3}]
@@ -62,7 +65,7 @@ def load(path):
 
 
 def kernels():
-    return list(csv.DictReader(open(HERE / "kernels.csv")))
+    return list(csv.DictReader(open(SET_DIR / "kernels.csv")))
 
 
 def kernel_names():
@@ -385,7 +388,9 @@ def cmd_collect(a):
 
 
 def main():
+    global SET_DIR, CONFIGS
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--set", default="", help="kernel set under sets/ (default: the E25 set here)")
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("make")
     s.add_argument("--oob-root", help="directory with <oob name>/config.yaml (make only)")
@@ -393,16 +398,22 @@ def main():
     for name, fn in (("check", cmd_check), ("build", cmd_build), ("run", cmd_run)):
         s = sub.add_parser(name)
         s.add_argument("names", nargs="*")
-        s.add_argument("--out", default=str(HERE / ("check" if name == "check" else "results")))
+        s.add_argument("--out", default=None)
         if name == "run":
             s.add_argument("--client", default=str(CLIENT))
             s.add_argument("--launcher", default="", help="command prefix for the client, e.g. a GPU guard")
         s.set_defaults(fn=fn)
     for name, fn in (("status", cmd_status), ("collect", cmd_collect)):
         s = sub.add_parser(name)
-        s.add_argument("--out", default=str(HERE / "results"))
+        s.add_argument("--out", default=None)
         s.set_defaults(fn=fn)
     a = p.parse_args()
+    if a.set:
+        SET_DIR = HERE / "sets" / a.set
+        CONFIGS = SET_DIR / "configs"
+    if hasattr(a, "out") and a.out is None:
+        base = "check" if a.cmd == "check" else "results"
+        a.out = str(HERE / (f"{base}-{a.set}" if a.set else base))
     a.fn(a)
 
 
